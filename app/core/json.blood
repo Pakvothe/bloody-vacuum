@@ -1,0 +1,94 @@
+/// Tolerant reading of whatever the relay sends: a missing or odd value becomes "unknown", never a failure.
+namespace vacuum
+
+pub enum Error { Bad }
+
+priv const MAX_TEXT: u64 = 160
+
+pub fn parse(text: str) -> std.json.Value fails { Error } {
+    std.json.Value.parse(text) catch { _ => fail .Bad }
+}
+
+pub fn field(v: std.json.Value, key: str) -> std.json.Value {
+    if v.get_view(key) is .Some(x) { return x.to_owned() }
+    .Null
+}
+
+pub fn items(v: std.json.Value) -> u64 {
+    if v.is_array() { std.num.min(v.len(), 256) } else { 0 }
+}
+
+pub fn item(v: std.json.Value, i: u64) -> std.json.Value {
+    if v.at_view(i) is .Some(x) { return x.to_owned() }
+    .Null
+}
+
+/// One line of at most MAX_TEXT bytes, without tabs or control characters.
+pub fn clean(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in s.chars() {
+        if out.len() >= MAX_TEXT { break }
+        if c < 32 || (c >= 127 && c < 160) || c == 0x061c || c == 0x200e || c == 0x200f || (c >= 0x2028 && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069) {
+            out.push_byte(' ')
+        } else {
+            let one: str = ""
+            std.text.push_char(mut one, c)
+            out.push_str(one)
+        }
+    }
+    out.to_str() catch { _ => "" }
+}
+
+/// Strings as they are, numbers and booleans written out, anything else empty.
+pub fn text_of(v: std.json.Value) -> str {
+    if v.as_str() is .Some(s) { return clean(s) }
+    if v.as_bool() is .Some(b) { return if b { "1" } else { "0" } }
+    if v.is_number() { return clean(v.encode()) }
+    ""
+}
+
+/// Whole number within +-10^15, or `or`. Booleans are 0 and 1.
+pub fn int_of(v: std.json.Value, or: i64) -> i64 {
+    if v.as_bool() is .Some(b) { return if b { 1 } else { 0 } }
+    if v.as_i64() is .Some(n) {
+        return if n > 1000000000000000 || n < -1000000000000000 { or } else { n }
+    }
+    if v.as_f64() is .Some(f) {
+        if f > -1000000000000000.0 && f < 1000000000000000.0 { return f.to_i64() }
+    }
+    or
+}
+
+pub fn float_of(v: std.json.Value) -> Option<f64> {
+    if v.as_f64() is .Some(f) {
+        if f > -1000000000.0 && f < 1000000000.0 { return .Some(f) }
+    }
+    .None
+}
+
+/// Lower case letters and digits of the last dotted part: "status.GoWash" and "go_wash" are both "gowash".
+pub fn key_of(s: str) -> str {
+    let out: str = ""
+    for c in s.chars() {
+        if c == '.' {
+            out = ""
+        } else if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+            if out.len() < 40 { std.text.push_char(mut out, c) }
+        } else if c >= 'A' && c <= 'Z' {
+            if out.len() < 40 { std.text.push_char(mut out, std.text.Char(c + 32)) }
+        }
+    }
+    out
+}
+
+/// An id as the JSON token it came as, so that it goes back with the same type.
+pub fn id_of(v: std.json.Value) -> str {
+    if v.as_str() is .Some(s) {
+        return if s.len() > 0 && s.len() <= 64 && clean(s) == s { v.encode() } else { "" }
+    }
+    if v.is_number() {
+        let t: str = v.encode()
+        return if t.len() <= 24 { t } else { "" }
+    }
+    ""
+}

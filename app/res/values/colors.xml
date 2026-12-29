@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="room0">#A9C7E8</color>
+    <color name="room1">#B5D9B0</color>
+    <color name="room2">#EFD29B</color>
+    <color name="room3">#D4BCE6</color>
+    <color name="room4">#9ED6D2</color>
+    <color name="room5">#EDB9B0</color>
+    <color name="floor">#DAD8D4</color>
+    <color name="wall">#54514D</color>
+    <color name="path">#8054514D</color>
+</resources>

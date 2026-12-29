@@ -1,0 +1,108 @@
+/// The TLS front for the phones (socat), its certificate, and the pairing QR.
+namespace relay
+
+priv fn command(program: str, move args: Vec<str>) -> std.sys.Command {
+    let c = std.sys.command(program)
+    c.args = args
+    c
+}
+
+/// Makes the self-signed certificate once. The key stays 0600.
+pub fn ensure_cert(dir: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    try {
+        // Empty ones are what a cut while making them leaves.
+        if cert_pin(dir).len() > 0 {
+            if read_file("$dir/key.pem") is .Some(key) {
+                if key.len() > 0 { return true }
+            }
+        }
+        // The key file is made first, so openssl writes into one nobody else can read.
+        for name in ["key.pem", "cert.pem"] {
+            let path = "$dir/$name"
+            if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
+            let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+            std.sys.Fs.close_quiet(move fd)
+        }
+        let c = command("openssl", ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-sha256", "-days", "3650", "-nodes", "-subj", "/CN=bloody-vacuum", "-keyout", "$dir/key.pem", "-out", "$dir/cert.pem"])
+        let done = std.sys.run_bytes(c, 65536)?
+        if done.status == (std.sys.Exit.Code { code: 0 }) { return true }
+        std.sys.Fs.remove("$dir/key.pem")?
+        std.sys.Fs.remove("$dir/cert.pem")?
+        false
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// SHA-256 of the certificate (DER), in hex: what the app pins.
+pub fn cert_pin(dir: str) -> str needs { std.sys.Fs } {
+    let .Some(pem) = read_file("$dir/cert.pem") else { return "" }
+    let lines = text(pem.view_of()).split("\n")
+    let body = std.bytes.Bytes.new()
+    let inside = false
+    for line in lines {
+        if line.starts_with("-----BEGIN") { inside = true } else if line.starts_with("-----END") { break } else if inside { body.push_str(line.trim()) }
+    }
+    let .Some(der) = unb64(body.view_of()) else { return "" }
+    if der.len() == 0 { return "" }
+    hex(std.crypto.sha256(der.view_of()))
+}
+
+/// socat takes TLS and hands plain HTTP to 127.0.0.1. `so-rcvtimeo` cuts a silent handshake, `-T` a
+/// silent connection (longer than a long poll), `max-children` caps them, and setpriv kills socat
+/// when the relay dies. A handshake fed byte by byte escapes all three: see `reap_front`.
+pub fn start_front(dir: str, listen: str, port: u64, local_port: u64) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let server = "OPENSSL-LISTEN:$port,reuseaddr,fork,max-children=32,backlog=32,bind=$listen,cert=$dir/cert.pem,key=$dir/key.pem,verify=0,openssl-min-proto-version=TLS1.2,so-rcvtimeo=8"
+    let c = command("setpriv", ["--pdeathsig", "KILL", "--", "socat", "-T", "40", "-t", "2", server, "TCP4:127.0.0.1:$local_port,connect-timeout=5"])
+    std.sys.spawn_io(c, .{ stdin: .Null, stdout: .Null, stderr: .Inherit, own_group: false, reset_sigpipe: true })?
+}
+
+/// A QR code in the terminal. The link goes to qrencode on stdin, never as an argument.
+pub fn print_qr(link: str) -> bool needs { std.sys.Process } {
+    try {
+        let c = command("qrencode", ["-t", "ANSIUTF8", "-m", "2"])
+        // It draws on this terminal itself.
+        let child = std.sys.spawn_io(c, .{ stdin: .Pipe, stdout: .Inherit, stderr: .Null, own_group: false, reset_sigpipe: true })?
+        let sent = try { child.write_all(bytes_of(link).view_of())? ; true } catch { std.sys.IoError { .. } => false }
+        child.close_stdin()
+        let status = std.sys.IoChild.wait(move child)?
+        sent && status == std.sys.Exit.Code { code: 0 }
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv const MAX_AGE_S: u64 = 120
+
+priv fn proc_text(path: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => "",
+        std.Malformed { .. } => "",
+    }
+}
+
+priv fn number_of(s: str) -> u64 {
+    let n: u64 = 0
+    for c in bytes_of(s) {
+        if c < '0' || c > '9' || n > 1000000000000 { break }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    n
+}
+
+/// Kills connections of the front that outlived anything a phone does.
+pub fn reap_front(pid: u32) needs { std.sys.Fs, std.sys.Process } {
+    let up = number_of(proc_text("/proc/uptime"))
+    let old: Vec<str> = ["-KILL"]
+    for child in proc_text("/proc/$pid/task/$pid/children").split(" ") {
+        if number_of(child) == 0 { continue }
+        let stat = proc_text("/proc/$child/stat").split(") ")
+        if stat.len() < 2 { continue }
+        let fields = stat[stat.len() - 1].split(" ")
+        if fields.len() < 20 { continue }
+        // Start time, in ticks of 1/100 s since boot.
+        if up > number_of(fields[19]) / 100 + MAX_AGE_S { old.push(child.clone()) }
+    }
+    if old.len() == 1 { return }
+    try { let _ = std.sys.run_bytes(command("kill", move old), 4096)? } catch { std.sys.IoError { .. } => {} }
+}

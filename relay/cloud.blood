@@ -1,0 +1,303 @@
+/// Calls to Xiaomi, as data: what to give `curl` on stdin and what its output means.
+/// Nothing secret ever goes into an argument.
+namespace relay
+
+priv const USER_AGENT: str = "Android-7.1.1-1.0.0-ONEPLUS A3010-136 APP/com.xiaomi.mihome APPV/10.5.201"
+priv const DOMAINS: [str; 4] = ["xiaomi.com", "mi.com", "xiaomi.net", "mi-fds.com"]
+
+pub struct Session {
+    user_id: str
+    ssecurity: str
+    service_token: str
+    pass_token: str
+    device_id: str
+    created: i64 = 0
+}
+
+pub struct Cloud {
+    dir: str
+    session: Session
+    place: str
+    did: str
+    model: str
+    /// Empty for Xiaomi. Only a loopback URL (a fake cloud) is accepted otherwise.
+    base: str
+    /// Seconds for a call; a test may shorten it for a fake cloud.
+    seconds: u64 = 20
+}
+
+pub fn load_session(dir: str) -> Option<Session> needs { std.sys.Fs } {
+    let .Some(v) = read_json("$dir/session.json") else { return .None }
+    let s = Session {
+        user_id: field_str(v, "userId"), ssecurity: field_str(v, "ssecurity"), service_token: field_str(v, "serviceToken"),
+        pass_token: field_str(v, "passToken"), device_id: field_str(v, "deviceId"), created: field_int(v, "created") ?? 0,
+    }
+    if s.ssecurity.len() == 0 || s.service_token.len() == 0 { return .None }
+    .Some(s)
+}
+
+pub fn save_session(dir: str, s: Session) -> bool needs { std.sys.Fs, std.sys.Random } {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    put_text(mut out, "userId", s.user_id)
+    put_text(mut out, "ssecurity", s.ssecurity)
+    put_text(mut out, "serviceToken", s.service_token)
+    put_text(mut out, "passToken", s.pass_token)
+    put_text(mut out, "deviceId", s.device_id)
+    put_num(mut out, "created", s.created)
+    out.push_byte('}')
+    write_secret(dir, "session.json", finish(move out))
+}
+
+pub fn known_region(place: str) -> bool {
+    let known: Vec<str> = ["us", "de", "sg", "cn", "ru", "tw", "in", "i2"]
+    known.contains(place.clone())
+}
+
+priv fn is_xiaomi(url: str) -> bool {
+    if !url.starts_with("https://") { return false }
+    let host = std.bytes.Bytes.new()
+    for i in 8..url.len() {
+        let c = url.byte(i)
+        if c == '/' || c == '?' || c == '#' { break }
+        if c >= 'A' && c <= 'Z' { host.push_byte(c + 32) } else if c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '.' || c == '-' || c == ':' { host.push_byte(c) } else { return false }
+    }
+    let h = finish(move host)
+    if h.ends_with(":443") { h = h[0..h.len() - 4].clone() }
+    if h.contains(":") { return false }
+    for i in 0..4u64 {
+        if h == DOMAINS[i] || h.ends_with(".${DOMAINS[i]}") { return true }
+    }
+    false
+}
+
+/// Where curl may be sent: Xiaomi over HTTPS, or the fake cloud when one was set.
+pub fn Cloud.allowed(c: Cloud, url: str) -> bool {
+    if c.base.len() > 0 { url.starts_with("${c.base}/") } else { is_xiaomi(url) }
+}
+
+priv fn Cloud.api_url(c: Cloud, path: str) -> str {
+    if c.base.len() > 0 { return "${c.base}/${c.place}/app$path" }
+    let host = if c.place == "cn" { "api.io.mi.com" } else { "${c.place}.api.io.mi.com" }
+    "https://$host/app$path"
+}
+
+priv fn Cloud.account_url(c: Cloud) -> str {
+    let root = if c.base.len() > 0 { c.base.clone() } else { "https://account.xiaomi.com" }
+    "$root/pass/serviceLogin?sid=xiaomiio&_json=true"
+}
+
+priv fn config_line(mut out: std.bytes.Bytes, key: str, value: str, mut ok: bool) {
+    out.push_str(key)
+    out.push_str(" = \"")
+    for ch in bytes_of(value) {
+        if ch < ' ' || ch == 127 { ok = false }
+        if ch == '"' || ch == '\\' { out.push_byte('\\') }
+        out.push_byte(ch)
+    }
+    out.push_str("\"\n")
+}
+
+priv fn Cloud.config(c: Cloud, url: str, headers: [str], body: str, seconds: u64) -> Option<str> {
+    if !c.allowed(url) { return .None }
+    let out = std.bytes.Bytes.new()
+    let ok = true
+    config_line(mut out, "url", url, mut ok)
+    config_line(mut out, "user-agent", USER_AGENT, mut ok)
+    config_line(mut out, "header", "Expect:", mut ok)
+    for h in headers { config_line(mut out, "header", h, mut ok) }
+    if body.len() > 0 { config_line(mut out, "data-raw", body, mut ok) }
+    config_line(mut out, "noproxy", "*", mut ok)
+    config_line(mut out, "proto", if c.base.len() > 0 { "=http" } else { "=https" }, mut ok)
+    out.push_str("include\nsilent\nhttp1.1\ngloboff\nconnect-timeout = 8\nmax-time = $seconds\nmax-filesize = 10485760\n")
+    if ok { .Some(finish(move out)) } else { .None }
+}
+
+pub enum Outcome {
+    /// The API's `result`.
+    Answer { result: std.json.Value },
+    /// A downloaded file.
+    File { data: Vec<u8> },
+    /// Certainly not executed.
+    Refused { reason: str },
+    /// May or may not have been executed.
+    Unsure { reason: str },
+}
+
+pub struct Job {
+    /// The API path, or empty for a download from `url`.
+    path: str
+    payload: str
+    url: str = ""
+    /// 0 the call itself, 1 asking the account server, 2 following its location.
+    phase: u8 = 0
+    renewed: bool = false
+    hops: u64 = 0
+    key: str = ""
+    location: str = ""
+    next: Option<Session> = .None
+}
+
+pub fn api_job(path: str, payload: str) -> Job { Job { path: path.clone(), payload: payload.clone() } }
+
+pub fn file_job(url: str) -> Job { Job { path: "", payload: "", url: url.clone() } }
+
+/// The curl config of the job's next request; `.None` when it cannot be built.
+pub fn Job.request(mut j: Job, c: Cloud) -> Option<str> needs { std.sys.Random, std.sys.Clock } {
+    let s = c.session
+    if j.phase == 1 {
+        let cookie = "Cookie: userId=${s.user_id}; passToken=${s.pass_token}; deviceId=${s.device_id}; sdkVersion=accountsdk-18.8.15"
+        let headers: Vec<str> = [cookie]
+        return c.config(c.account_url(), headers.view_of(), "", 10)
+    }
+    if j.phase == 2 {
+        let cookie = "Cookie: deviceId=${s.device_id}; sdkVersion=accountsdk-18.8.15"
+        let headers: Vec<str> = [cookie]
+        return c.config(j.location, headers.view_of(), "", 10)
+    }
+    if j.path.len() == 0 {
+        // No cookies: the file server never sees the session.
+        let none: Vec<str> = []
+        return c.config(j.url, none.view_of(), "", 30)
+    }
+    let raw = random(8)
+    if raw.len() != 8 || !known_region(c.place) { return .None }
+    let minutes = now_s() / 60
+    for shift in [24u64, 16, 8, 0] { raw.push((minutes >> shift).to_u8()) }
+    let nonce = b64(raw.view_of())
+    let .Some(body) = signed_body(j.path, j.payload, s.ssecurity, nonce) else { return .None }
+    j.key = signed_nonce(s.ssecurity, nonce) ?? ""
+    let headers: Vec<str> = [
+        "Accept-Encoding: identity",
+        "Content-Type: application/x-www-form-urlencoded",
+        "x-xiaomi-protocal-flag-cli: PROTOCAL-HTTP2",
+        "MIOT-ENCRYPT-ALGORITHM: ENCRYPT-RC4",
+        "Cookie: userId=${s.user_id}; serviceToken=${s.service_token}; yetAnotherServiceToken=${s.service_token}; locale=en_GB; channel=MI_APP_STORE",
+    ]
+    c.config(c.api_url(j.path), headers.view_of(), body, c.seconds)
+}
+
+pub struct Response {
+    status: u64
+    cookies: Vec<(str, str)> = []
+    location: str = ""
+    body: Vec<u8> = []
+}
+
+/// What `curl --include` wrote: header blocks, then the body.
+pub fn parse_response(data: [u8]) -> Option<Response> {
+    let at: u64 = 0
+    while at < data.len() {
+        let end = at
+        while end + 3 < data.len() && !(data[end] == '\r' && data[end + 1] == '\n' && data[end + 2] == '\r' && data[end + 3] == '\n') { end += 1 }
+        if end + 3 >= data.len() { return .None }
+        let lines = std.text.from_utf8_lossy(data[at..end]).split("\r\n")
+        if lines.len() == 0 || !lines[0].starts_with("HTTP/") { return .None }
+        let words = lines[0].split(" ")
+        if words.len() < 2 { return .None }
+        let status = try { std.num.parse_u64(words[1])? } catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
+        at = end + 4
+        if status == 100 { continue }
+        let r = Response { status: status }
+        for i in 1..lines.len() {
+            let parts = lines[i].split(":")
+            if parts.len() < 2 { continue }
+            let name: str = parts[0].trim().clone()
+            let value: str = lines[i][parts[0].len() + 1..lines[i].len()].trim().clone()
+            if name.len() == 10 && (name == "Set-Cookie" || name == "set-cookie" || name == "Set-cookie") {
+                let pair = value.split(";")[0].clone()
+                let kv = pair.split("=")
+                if kv.len() >= 2 {
+                    let content: str = pair[kv[0].len() + 1..pair.len()].clone()
+                    if content.len() > 0 && content != "EXPIRED" { r.cookies.push((kv[0].trim().clone(), content)) }
+                }
+            }
+            if name == "Location" || name == "location" { r.location = value.clone() }
+        }
+        for i in at..data.len() { r.body.push(data[i]) }
+        return .Some(r)
+    }
+    .None
+}
+
+priv fn account_json(data: [u8]) -> Option<std.json.Value> {
+    let start: u64 = 0
+    while start < data.len() && data[start] != '{' { start += 1 }
+    parse_json(data[start..data.len()])
+}
+
+/// What may be kept and sent back in a cookie.
+priv fn sound(token: str) -> bool {
+    if token.len() == 0 || token.len() > 4096 { return false }
+    for b in bytes_of(token) {
+        if b < 33 || b > 126 || b == ';' { return false }
+    }
+    true
+}
+
+priv fn expired() -> Option<Outcome> { .Some(Outcome.Refused { reason: "session_expired" }) }
+
+/// What curl's end means. `.None`: the job goes on with another request.
+pub fn Job.answer(mut j: Job, mut c: Cloud, exit: u64, output: [u8]) -> Option<Outcome> needs { std.sys.Fs, std.sys.Random } {
+    if exit != 0 {
+        // Renewing only follows a 401, so the order was not executed.
+        if j.phase != 0 { return .Some(Outcome.Refused { reason: "cloud_unreachable" }) }
+        // Resolving, connecting or the TLS handshake failed: nothing was sent.
+        if exit == 6 || exit == 7 || exit == 35 || exit == 60 { return .Some(Outcome.Refused { reason: "cloud_unreachable" }) }
+        return .Some(Outcome.Unsure { reason: if exit == 28 { "timeout" } else { "connection_lost" } })
+    }
+    let .Some(r) = parse_response(output) else { return .Some(Outcome.Unsure { reason: "unreadable_answer" }) }
+    if j.phase == 1 {
+        let .Some(v) = account_json(r.body.view_of()) else { return expired() }
+        let ssecurity = field_str(v, "ssecurity")
+        let location = field_str(v, "location")
+        if r.status != 200 || !sound(ssecurity) || !c.allowed(location) { return expired() }
+        let pass = field_str(v, "passToken")
+        if pass.len() == 0 { pass = c.session.pass_token.clone() }
+        if !sound(pass) { return expired() }
+        j.next = .Some(Session {
+            user_id: c.session.user_id.clone(), ssecurity: ssecurity, service_token: "", pass_token: pass,
+            device_id: c.session.device_id.clone(), created: c.session.created,
+        })
+        j.location = location
+        j.phase = 2
+        j.hops = 0
+        return .None
+    }
+    if j.phase == 2 {
+        for cookie in r.cookies {
+            if cookie.0 != "serviceToken" { continue }
+            let .Some(next) = j.next.clone() else { return expired() }
+            if !sound(cookie.1) { return expired() }
+            next.service_token = cookie.1.clone()
+            c.session = next
+            if !save_session(c.dir, c.session) { return .Some(Outcome.Refused { reason: "session_not_saved" }) }
+            j.phase = 0
+            return .None
+        }
+        j.hops += 1
+        if r.location.len() == 0 || j.hops > 4 || !c.allowed(r.location) { return expired() }
+        j.location = r.location.clone()
+        return .None
+    }
+    if j.path.len() == 0 {
+        if r.status != 200 || r.body.len() == 0 { return .Some(Outcome.Refused { reason: "no_file" }) }
+        return .Some(Outcome.File { data: r.body.clone() })
+    }
+    if r.status == 401 {
+        if j.renewed { return expired() }
+        j.renewed = true
+        j.phase = 1
+        return .None
+    }
+    if r.status != 200 {
+        return .Some(if r.status >= 400 && r.status < 500 { Outcome.Refused { reason: "http_${r.status}" } } else { Outcome.Unsure { reason: "http_${r.status}" } })
+    }
+    let .Some(plain) = open_answer(j.key, r.body.view_of()) else { return .Some(Outcome.Unsure { reason: "unreadable_answer" }) }
+    let .Some(v) = parse_json(plain.view_of()) else { return .Some(Outcome.Unsure { reason: "unreadable_answer" }) }
+    let code = field_int(v, "code") ?? -1
+    // GUESS: whether a failing top-level code can still have reached the robot.
+    if code != 0 { return .Some(Outcome.Unsure { reason: "cloud_code_$code" }) }
+    let result: std.json.Value = if v.get_view("result") is .Some(x) { x.to_owned() } else { std.json.Value.Null }
+    .Some(Outcome.Answer { result: result })
+}

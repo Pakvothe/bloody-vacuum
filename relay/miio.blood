@@ -1,0 +1,73 @@
+/// The miio packet of the local protocol (see tools/miio.py).
+namespace relay
+
+pub const HEADER: u64 = 32
+
+pub fn hello_packet() -> Vec<u8> {
+    let p: Vec<u8> = [0x21, 0x31, 0x00, 0x20]
+    for _ in 0..28u64 { p.push(255) }
+    p
+}
+
+priv fn md5_of(data: [u8]) -> Vec<u8> {
+    let d = std.crypto.md5(data)
+    let out: Vec<u8> = []
+    for i in 0..16u64 { out.push(d[i]) }
+    out
+}
+
+priv fn append(mut out: Vec<u8>, data: [u8]) {
+    for c in data { out.push(c) }
+}
+
+priv fn key_iv(token: [u8]) -> (Vec<u8>, Vec<u8>) {
+    let key = md5_of(token)
+    let joined: Vec<u8> = []
+    append(mut joined, key.view_of())
+    append(mut joined, token)
+    (key, md5_of(joined.view_of()))
+}
+
+/// `.None` when the payload does not fit the 16-bit length.
+pub fn miio_encode(token: [u8], device: [u8], stamp: u32, payload: [u8]) -> Option<Vec<u8>> {
+    if payload.len() > 65000 || device.len() != 4 { return .None }
+    let k = key_iv(token)
+    let body = cbc_encrypt(k.0.view_of(), k.1.view_of(), payload)
+    let total = HEADER + body.len()
+    let head: Vec<u8> = [0x21, 0x31]
+    head.push((total >> 8).to_u8())
+    head.push(total.to_u8())
+    for _ in 0..4u64 { head.push(0) }
+    append(mut head, device)
+    head.push((stamp >> 24).to_u8())
+    head.push((stamp >> 16).to_u8())
+    head.push((stamp >> 8).to_u8())
+    head.push(stamp.to_u8())
+    let checked: Vec<u8> = []
+    append(mut checked, head.view_of())
+    append(mut checked, token)
+    append(mut checked, body.view_of())
+    append(mut head, md5_of(checked.view_of()).view_of())
+    append(mut head, body.view_of())
+    .Some(head)
+}
+
+/// The payload of a data packet, after checking its length and checksum.
+pub fn miio_decode(token: [u8], packet: [u8]) -> Option<Vec<u8>> {
+    if packet.len() <= HEADER || packet[0] != 0x21 || packet[1] != 0x31 { return .None }
+    if (packet[2].to_u64() << 8) + packet[3].to_u64() != packet.len() { return .None }
+    let checked: Vec<u8> = []
+    append(mut checked, packet[0..16])
+    append(mut checked, token)
+    append(mut checked, packet[32..packet.len()])
+    let sum = md5_of(checked.view_of())
+    for i in 0..16u64 {
+        if sum[i] != packet[16 + i] { return .None }
+    }
+    let k = key_iv(token)
+    cbc_decrypt(k.0.view_of(), k.1.view_of(), packet[32..packet.len()])
+}
+
+pub fn be32(data: [u8], at: u64) -> u32 {
+    (data[at].to_u32() << 24) | (data[at + 1].to_u32() << 16) | (data[at + 2].to_u32() << 8) | data[at + 3].to_u32()
+}

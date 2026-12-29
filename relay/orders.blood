@@ -1,0 +1,503 @@
+/// The allowlist of orders: parsing /v1/do, the MIoT steps of each one, and what shows it happened.
+namespace relay
+
+pub const ACTIONS: [str; 18] = ["start", "pause", "resume", "stop", "dock", "locate", "clean_rooms", "run_plan", "set", "empty_dust", "wash_mop", "dry_mop", "stop_station", "schedule_on", "plan_save", "plan_delete", "schedule_save", "schedule_delete"]
+
+priv const MAX_ID: i64 = 9000000000000000
+priv const MAX_PLANS: u64 = 5
+priv const MAX_SCHEDULES: u64 = 10
+
+pub struct Order {
+    id: str
+    action: str
+    rooms: Vec<i64> = []
+    times: Option<i64> = .None
+    suction: Option<i64> = .None
+    water: Option<i64> = .None
+    mode: Option<i64> = .None
+    name: str = ""
+    value: i64 = 0
+    target: i64 = 0
+    on: bool = false
+    /// For what is saved: `target` 0 is a new one.
+    steps: Vec<PlanStep> = []
+    days: Vec<i64> = []
+    time: i64 = 0
+    repeat: bool = false
+}
+
+/// One call to the robot: an action (with at most one input) or a property write.
+pub struct Step {
+    write: bool
+    siid: u64
+    iid: u64
+    input: u64 = 0
+    value: Val = Val.Int { v: 0 }
+}
+
+pub fn is_action(name: str) -> bool {
+    for i in 0..18u64 {
+        if ACTIONS[i] == name { return true }
+    }
+    false
+}
+
+priv fn is_uuid(s: str) -> bool {
+    if s.len() != 36 { return false }
+    for i in 0..36u64 {
+        let c = s.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if c != '-' { return false }
+        } else if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F') {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ranged(v: std.json.Value, key: str, min: i64, max: i64, mut ok: bool) -> Option<i64> {
+    let .Some(x) = v.get_view(key) else { return .None }
+    let .Some(n) = x.as_i64() else {
+        ok = false
+        return .None
+    }
+    if n < min || n > max { ok = false }
+    .Some(n)
+}
+
+priv fn listed(list: [str], key: str) -> bool {
+    for k in list {
+        if k == key { return true }
+    }
+    false
+}
+
+priv fn keys_allowed(v: std.json.Value, extra: [str]) -> bool {
+    let .Object { keys, .. } = v else { return false }
+    for i in 0..keys.len() {
+        if keys[i] != "id" && keys[i] != "action" && !listed(extra, keys[i]) { return false }
+        for j in 0..i {
+            if keys[j] == keys[i] { return false }
+        }
+    }
+    true
+}
+
+priv fn flag_of(v: std.json.Value, key: str, mut ok: bool) -> bool {
+    if v.get_view(key) is .Some(x) {
+        if x.as_bool() is .Some(b) { return b }
+    }
+    ok = false
+    false
+}
+
+priv fn whole_of(v: std.json.Value, key: str, min: i64, max: i64, mut ok: bool) -> i64 {
+    if ranged(v, key, min, max, mut ok) is .Some(n) { return n }
+    ok = false
+    0
+}
+
+/// Whole numbers in a range, none twice.
+priv fn numbers_of(v: std.json.Value, key: str, min: i64, max: i64, most: u64, mut ok: bool) -> Vec<i64> {
+    let out: Vec<i64> = []
+    let .Some(list) = v.get_view(key) else {
+        ok = false
+        return out
+    }
+    if !list.is_array() || list.len() > most {
+        ok = false
+        return out
+    }
+    for i in 0..list.len() {
+        let n: i64 = -1
+        if list.at_view(i) is .Some(x) { n = x.as_i64() ?? -1 }
+        if n < min || n > max || out.contains(n) { ok = false }
+        out.push(n)
+    }
+    out
+}
+
+priv fn plan_name_ok(name: str) -> bool {
+    if name.trim().len() == 0 || name.len() > 21 { return false }
+    for c in name.chars() {
+        if c < 32 || c >= 127 && c < 160 { return false }
+    }
+    true
+}
+
+priv fn steps_in(v: std.json.Value, mut ok: bool) -> Vec<PlanStep> {
+    let out: Vec<PlanStep> = []
+    let .Some(list) = v.get_view("steps") else {
+        ok = false
+        return out
+    }
+    if !list.is_array() || list.len() == 0 || list.len() > 5 {
+        ok = false
+        return out
+    }
+    for i in 0..list.len() {
+        let .Some(x) = list.at_view(i) else { continue }
+        // Eight keys, all read below: anything else is one too many.
+        if !x.is_object() || x.len() != 8 {
+            ok = false
+            return out
+        }
+        out.push(PlanStep {
+            rooms: numbers_of(x, "rooms", 0, 100000, 32, mut ok),
+            mode: whole_of(x, "mode", 1, 4, mut ok),
+            suction: whole_of(x, "suction", 1, 4, mut ok),
+            water: whole_of(x, "water", 0, 3, mut ok),
+            times: whole_of(x, "times", 1, 3, mut ok),
+            path: whole_of(x, "path", 1, 3, mut ok),
+            dust: flag_of(x, "dust", mut ok),
+            wash: flag_of(x, "wash", mut ok),
+        })
+    }
+    out
+}
+
+/// `.None` for anything that is not exactly an allowed order.
+pub fn parse_order(body: [u8]) -> Option<Order> {
+    let .Some(v) = parse_json(body) else { return .None }
+    let order = Order { id: field_str(v, "id"), action: field_str(v, "action") }
+    if !is_uuid(order.id) || !is_action(order.action) { return .None }
+    let allowed: Vec<str> = []
+    let ok = true
+    if order.action == "clean_rooms" {
+        allowed = ["rooms", "times", "suction", "water", "mode"]
+        let .Some(list) = v.get_view("rooms") else { return .None }
+        if !list.is_array() || list.len() == 0 || list.len() > 32 { return .None }
+        for i in 0..list.len() {
+            let .Some(x) = list.at_view(i) else { return .None }
+            let .Some(n) = x.as_i64() else { return .None }
+            if order.rooms.contains(n) { return .None }
+            order.rooms.push(n)
+        }
+        order.times = ranged(v, "times", 1, 3, mut ok)
+        order.suction = ranged(v, "suction", 1, 4, mut ok)
+        order.water = ranged(v, "water", 0, 3, mut ok)
+        order.mode = ranged(v, "mode", 1, 4, mut ok)
+    } else if order.action == "run_plan" {
+        allowed = ["plan"]
+        let .Some(n) = ranged(v, "plan", 0, 9000000000000000, mut ok) else { return .None }
+        order.target = n
+    } else if order.action == "set" {
+        allowed = ["name", "value"]
+        order.name = field_str(v, "name")
+        let known = false
+        for s in settings_table() {
+            if s.name != order.name { continue }
+            known = true
+            let .Some(x) = v.get_view("value") else { return .None }
+            if s.flag {
+                let .Some(flag) = x.as_bool() else { return .None }
+                order.value = if flag { 1 } else { 0 }
+            } else {
+                let .Some(n) = x.as_i64() else { return .None }
+                if n < s.min || n > s.max { return .None }
+                order.value = n
+            }
+        }
+        if !known { return .None }
+    } else if order.action == "schedule_on" {
+        allowed = ["schedule", "on"]
+        // The contract's `schedule_on{id,on}` clashes with the order's own `id`.
+        let .Some(n) = ranged(v, "schedule", 0, 9000000000000000, mut ok) else { return .None }
+        order.target = n
+        let .Some(x) = v.get_view("on") else { return .None }
+        let .Some(flag) = x.as_bool() else { return .None }
+        order.on = flag
+    } else if order.action == "plan_save" {
+        allowed = ["plan", "name", "steps"]
+        order.target = whole_of(v, "plan", 0, MAX_ID, mut ok)
+        order.name = field_str(v, "name").trim().clone()
+        if !plan_name_ok(order.name) { ok = false }
+        order.steps = steps_in(v, mut ok)
+    } else if order.action == "plan_delete" {
+        allowed = ["plan"]
+        order.target = whole_of(v, "plan", 1, MAX_ID, mut ok)
+    } else if order.action == "schedule_save" {
+        allowed = ["schedule", "plan", "days", "hour", "minute", "repeat", "on"]
+        order.target = whole_of(v, "schedule", 0, MAX_ID, mut ok)
+        order.value = whole_of(v, "plan", 1, MAX_ID, mut ok)
+        order.days = numbers_of(v, "days", 1, 7, 7, mut ok)
+        if order.days.len() == 0 { ok = false }
+        order.time = whole_of(v, "hour", 0, 23, mut ok) * 256 + whole_of(v, "minute", 0, 59, mut ok)
+        order.repeat = flag_of(v, "repeat", mut ok)
+        order.on = flag_of(v, "on", mut ok)
+    } else if order.action == "schedule_delete" {
+        allowed = ["schedule"]
+        order.target = whole_of(v, "schedule", 1, MAX_ID, mut ok)
+    }
+    if !ok || !keys_allowed(v, allowed.view_of()) { return .None }
+    .Some(order)
+}
+
+priv fn write_step(siid: u64, piid: u64, move value: Val) -> Step {
+    Step { write: true, siid: siid, iid: piid, value: move value }
+}
+
+priv fn run(siid: u64, aiid: u64) -> Step { Step { write: false, siid: siid, iid: aiid } }
+
+/// Whether it sets the robot to do something new.
+pub fn begins(action: str) -> bool {
+    for a in ["start", "clean_rooms", "run_plan", "empty_dust", "wash_mop", "dry_mop"] {
+        if action == a { return true }
+    }
+    false
+}
+
+/// The robot's own limits, and what would leave a schedule without its plan. Empty when nothing stands in the way.
+pub fn hurdle(order: Order, p: Props) -> str {
+    // One thing at a time, also with two phones: what is running has to end or be stopped first.
+    let now = activity(p)
+    let task = station_task(p)
+    if now == "cleaning" || now == "paused" || now == "returning" || now == "station" || mid_charge(p) || task == "emptying" || task == "washing" || task == "drying" {
+        if begins(order.action) { return "robot_busy" }
+    }
+    if order.action == "plan_save" && order.target == 0 && robot_plans(p).len() >= MAX_PLANS { return "too_many" }
+    if order.action == "plan_delete" {
+        if (schedules_of(p).filter { s => s.plan == .Some(order.target) }).len() > 0 { return "plan_in_use" }
+    }
+    if order.action == "schedule_save" {
+        let list = schedules_of(p)
+        if order.target == 0 && list.len() >= MAX_SCHEDULES { return "too_many" }
+        let week = week_of(order.days.view_of(), order.repeat)
+        for s in list {
+            if s.id != order.target && s.week == week && s.time == order.time { return "same_time" }
+        }
+    }
+    ""
+}
+
+/// What add and modify take. The names are not those get-user-define answers with.
+priv fn plan_text(order: Order) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    put_num(mut out, "id", if order.target == 0 { -1i64 } else { order.target })
+    put_num(mut out, "source", 0)
+    put_text(mut out, "name", order.name)
+    put_key(mut out, "user_cfg")
+    out.push_byte('[')
+    for s in order.steps {
+        put_sep(mut out)
+        out.push_byte('{')
+        put_num(mut out, "mode", if s.rooms.len() == 0 { 1i64 } else { 3i64 })
+        put_num(mut out, "mop", s.mode)
+        put_num(mut out, "fan_level", s.suction)
+        put_num(mut out, "water_level", s.water)
+        put_num(mut out, "more", (if s.dust { 1i64 } else { 0i64 }) + (if s.wash { 2i64 } else { 0i64 }))
+        put_num(mut out, "clean_path", s.path)
+        put_num(mut out, "clean_count", s.times)
+        if s.rooms.len() > 0 {
+            put_key(mut out, "room_ids")
+            out.push_byte('[')
+            for r in s.rooms {
+                put_sep(mut out)
+                out.push_i64(r)
+            }
+            out.push_byte(']')
+        }
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+    finish(move out)
+}
+
+priv fn schedule_text(order: Order, id: i64) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    put_num(mut out, "id", id)
+    put_num(mut out, "mode", 7)
+    put_num(mut out, "on", if order.on { 1i64 } else { 0i64 })
+    put_num(mut out, "week", week_of(order.days.view_of(), order.repeat))
+    put_num(mut out, "time", order.time)
+    put_num(mut out, "cid", order.value)
+    out.push_byte('}')
+    finish(move out)
+}
+
+priv fn tell(siid: u64, aiid: u64, input: u64, move value: Val) -> Step {
+    Step { write: false, siid: siid, iid: aiid, input: input, value: move value }
+}
+
+/// Saving and deleting. `fresh` is the id of a new schedule. All seen working on the real robot.
+priv fn saving(order: Order, p: Props, fresh: i64) -> Option<Step> {
+    let plan_known = (robot_plans(p).filter { x => x.id == order.target }).len() == 1
+    let schedule = schedules_of(p).filter { x => x.id == order.target }
+    match order.action {
+        "plan_save" => {
+            if order.target != 0 && !plan_known { return .None }
+            let known = rooms_of(p)
+            for s in order.steps {
+                for r in s.rooms {
+                    if (known.filter { k => k.id == r }).len() == 0 { return .None }
+                }
+            }
+            .Some(tell(2, if order.target == 0 { 38 } else { 40 }, 42, Val.Text { v: plan_text(order) }))
+        }
+        "plan_delete" => if plan_known { .Some(tell(2, 39, 43, Val.Int { v: order.target })) } else { .None },
+        "schedule_save" => {
+            if (robot_plans(p).filter { x => x.id == order.value }).len() != 1 { return .None }
+            if order.target == 0 { return .Some(tell(2, 23, 24, Val.Text { v: schedule_text(order, fresh) })) }
+            // One without a plan has settings that would be lost.
+            if schedule.len() != 1 || schedule[0].plan.is_none() { return .None }
+            .Some(tell(2, 24, 24, Val.Text { v: schedule_text(order, order.target) }))
+        }
+        "schedule_delete" => if schedule.len() == 1 { .Some(tell(2, 25, 24, Val.Text { v: "[${order.target}]" })) } else { .None },
+        _ => .None,
+    }
+}
+
+/// `.None` when the order names something the robot does not have.
+pub fn steps_of(order: Order, p: Props, plans: [Plan], fresh: i64) -> Option<Vec<Step>> {
+    let steps: Vec<Step> = []
+    if order.action.ends_with("_save") || order.action.ends_with("_delete") {
+        let .Some(step) = saving(order, p, fresh) else { return .None }
+        steps.push(step)
+        return .Some(steps)
+    }
+    let rooms: Vec<i64> = []
+    let times = order.times
+    let suction = order.suction
+    let water = order.water
+    let mode = order.mode
+    if order.action == "run_plan" {
+        if (robot_plans(p).filter { x => x.id == order.target }).len() == 1 {
+            steps.push(Step { write: false, siid: 2, iid: 42, input: 43, value: Val.Int { v: order.target } })
+            return .Some(steps)
+        }
+        let found = false
+        for plan in plans {
+            if plan.id != order.target { continue }
+            found = true
+            for r in plan.rooms { rooms.push(r) }
+            times = plan.times
+            suction = plan.suction
+            water = plan.water
+            mode = plan.mode
+        }
+        if !found || rooms.len() == 0 { return .None }
+    } else if order.action == "clean_rooms" {
+        for r in order.rooms { rooms.push(r) }
+    }
+    if rooms.len() > 0 {
+        let known = rooms_of(p)
+        let list = ""
+        for r in rooms {
+            if (known.filter { k => k.id == r }).len() == 0 { return .None }
+            if list.len() > 0 { list.push(",") }
+            list.push("$r")
+        }
+        if mode is .Some(n) { steps.push(write_step(2, 4, Val.Int { v: n })) }
+        if suction is .Some(n) { steps.push(write_step(2, 9, Val.Int { v: n })) }
+        if water is .Some(n) { steps.push(write_step(2, 10, Val.Int { v: n })) }
+        if times is .Some(n) { steps.push(write_step(2, 8, Val.Int { v: n })) }
+        steps.push(Step { write: false, siid: 2, iid: 16, input: 15, value: Val.Text { v: list } })
+        return .Some(steps)
+    }
+    // All of them seen working on the real robot.
+    match order.action {
+        "start" => steps.push(run(2, 1)),
+        "pause" => steps.push(run(2, 7)),
+        "resume" => steps.push(run(2, 8)),
+        "stop" => steps.push(run(2, 2)),
+        "dock" => steps.push(run(3, 1)),
+        "locate" => steps.push(run(6, 1)),
+        "empty_dust" => steps.push(run(2, 18)),
+        "wash_mop" => steps.push(run(2, 19)),
+        "dry_mop" => steps.push(run(2, 20)),
+        "stop_station" => {
+            let task = station_task(p)
+            if task == "washing" { steps.push(run(2, 31)) } else if task == "drying" { steps.push(run(2, 32)) } else { return .None }
+        }
+        "set" => {
+            for s in settings_table() {
+                if s.name != order.name { continue }
+                let value: Val = if s.flag { Val.Flag { v: order.value != 0 } } else { Val.Int { v: order.value } }
+                steps.push(write_step(s.siid, s.piid, move value))
+            }
+        }
+        // Seen working on the real robot. The input is a text, although the spec says a number.
+        "schedule_on" => {
+            if (schedules_of(p).filter { s => s.id == order.target && s.on != order.on }).len() != 1 { return .None }
+            let state: u64 = if order.on { 1 } else { 0 }
+            steps.push(Step { write: false, siid: 20, iid: 6, input: 2, value: Val.Text { v: "{\"id\":${order.target},\"on\":$state}" } })
+        }
+        _ => {}
+    }
+    if steps.len() == 0 { .None } else { .Some(steps) }
+}
+
+/// Whether the state shows what the order asked; `.None` when nothing would.
+pub fn shows(order: Order, p: Props) -> Option<bool> {
+    let a = activity(p)
+    match order.action {
+        "start" | "resume" | "clean_rooms" | "run_plan" => .Some(a == "cleaning"),
+        "pause" => .Some(a == "paused"),
+        "stop" => .Some((a == "idle" || a == "charging") && !mid_charge(p)),
+        "dock" => .Some(a == "returning" || a == "charging"),
+        "set" => {
+            for s in settings_table() {
+                if s.name == order.name { return .Some(p.int(s.siid, s.piid) == .Some(order.value)) }
+            }
+            .None
+        }
+        "empty_dust" => .Some(station_task(p) == "emptying"),
+        "wash_mop" => .Some(station_task(p) == "washing"),
+        "dry_mop" => .Some(station_task(p) == "drying"),
+        "stop_station" => .Some(station_task(p) == "none"),
+        "plan_save" => {
+            let rooms: Vec<i64> = []
+            for s in order.steps {
+                for r in s.rooms {
+                    if !rooms.contains(r) { rooms.push(r) }
+                }
+            }
+            rooms.sort()
+            for x in robot_plans(p) {
+                let have = x.rooms.clone()
+                have.sort()
+                if (order.target == 0 || x.id == order.target) && x.name == order.name && have == rooms { return .Some(true) }
+            }
+            .Some(false)
+        }
+        "plan_delete" => .Some((robot_plans(p).filter { x => x.id == order.target }).len() == 0),
+        "schedule_save" => {
+            let week = week_of(order.days.view_of(), order.repeat)
+            .Some((schedules_of(p).filter { s => (order.target == 0 || s.id == order.target) && s.week == week && s.time == order.time && s.on == order.on && s.plan == .Some(order.value) }).len() == 1)
+        }
+        "schedule_delete" => .Some((schedules_of(p).filter { s => s.id == order.target }).len() == 0),
+        "schedule_on" => .Some(schedules_of(p).filter { s => s.id == order.target && s.on == order.on }.len() == 1),
+        _ => .None,
+    }
+}
+
+pub fn step_path(step: Step) -> str {
+    if step.write { "/miotspec/prop/set" } else { "/miotspec/action" }
+}
+
+pub fn step_payload(step: Step, did: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"params\":")
+    if step.write { out.push_byte('[') }
+    out.push_byte('{')
+    put_text(mut out, "did", did)
+    put_num(mut out, "siid", step.siid.to_i64())
+    put_num(mut out, if step.write { "piid" } else { "aiid" }, step.iid.to_i64())
+    if step.write {
+        put_key(mut out, "value")
+        put_val(mut out, step.value)
+    } else {
+        put_key(mut out, "in")
+        out.push_byte('[')
+        // Through the cloud an input is its bare value; `{piid, value}` is only for the local protocol, and the
+        // robot leaves that one unanswered.
+        if step.input != 0 { put_val(mut out, step.value) }
+        out.push_byte(']')
+    }
+    out.push_byte('}')
+    if step.write { out.push_byte(']') }
+    out.push_byte('}')
+    finish(move out)
+}

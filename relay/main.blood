@@ -1,0 +1,269 @@
+/// The Bloody Vacuum relay. See README.md.
+namespace relay
+
+priv const USAGE: str = "usage: relay serve|demo|pair|phones|forget NAME [--private DIR] [--port 8788] [--local-port 8789] [--bind 0.0.0.0] [--plain]\n  serve: [--robot IP:PORT] [--cloud http://127.0.0.1:PORT]   pair: [--host NAME] [--demo] [--print-link]\n"
+
+priv struct Args {
+    command: str = ""
+    name: str = ""
+    dir: str = ""
+    port: u64 = 8788
+    local_port: u64 = 8789
+    bind: str = "0.0.0.0"
+    host: str = ""
+    robot: str = ""
+    cloud: str = ""
+    cloud_timeout: u64 = 20
+    plain: bool = false
+    brisk: bool = false
+    demo: bool = false
+    print_link: bool = false
+}
+
+priv fn port_of(s: str) -> Option<u64> {
+    try {
+        let n = std.num.parse_u64(s)?
+        if n <= 65535 { .Some(n) } else { .None }
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+priv fn parse_args(argv: [str]) -> Option<Args> {
+    if argv.len() == 0 { return .None }
+    let a = Args { command: argv[0].clone() }
+    let i: u64 = 1
+    if a.command == "forget" {
+        if argv.len() < 2 { return .None }
+        a.name = argv[1].clone()
+        i = 2
+    }
+    while i < argv.len() {
+        let flag = argv[i].clone()
+        i += 1
+        if flag == "--plain" { a.plain = true } else if flag == "--brisk" { a.brisk = true } else if flag == "--demo" { a.demo = true } else if flag == "--print-link" { a.print_link = true } else {
+            if i >= argv.len() { return .None }
+            let value = argv[i].clone()
+            i += 1
+            if flag == "--private" {
+                a.dir = value
+            } else if flag == "--port" {
+                let .Some(n) = port_of(value) else { return .None }
+                a.port = n
+            } else if flag == "--local-port" {
+                let .Some(n) = port_of(value) else { return .None }
+                a.local_port = n
+            } else if flag == "--bind" {
+                a.bind = value
+            } else if flag == "--host" {
+                a.host = value
+            } else if flag == "--robot" {
+                a.robot = value
+            } else if flag == "--cloud-timeout" {
+                let .Some(n) = port_of(value) else { return .None }
+                a.cloud_timeout = n
+            } else if flag == "--cloud" {
+                a.cloud = value
+            } else {
+                return .None
+            }
+        }
+    }
+    if a.command == "demo" { a.demo = true }
+    if a.dir.len() == 0 { a.dir = if a.demo { ".cache/demo" } else { "private" } }
+    .Some(a)
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("relay: $line") }
+
+/// The first address of this machine that a phone could reach.
+priv fn lan_address() -> str needs { std.sys.Net } {
+    try {
+        for ip in std.sys.Net.local_addrs()? {
+            let o = ip.octets()
+            if o[0] == 192 && o[1] == 168 || o[0] == 10 { return ip.text() }
+        }
+        "127.0.0.1"
+    } catch {
+        std.sys.IoError { .. } => "127.0.0.1"
+    }
+}
+
+priv fn pair_command(a: Args) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Net } {
+    if !private_dir(a.dir) || !ensure_cert(a.dir) {
+        say("cannot prepare the private folder or the certificate")
+        return 1
+    }
+    let code = new_code(a.dir, 600)
+    let pin = cert_pin(a.dir)
+    if code.len() == 0 || pin.len() == 0 {
+        say("cannot make a pairing code")
+        return 1
+    }
+    let host = if a.host.len() > 0 { a.host.clone() } else { lan_address() }
+    let link = "bloodyvacuum://pair?host=$host&port=${a.port}&pin=$pin&code=$code"
+    let shown = !a.print_link && print_qr(link)
+    try {
+        if !shown { std.sys.Stdio.write_out(bytes_of("$link\n").view_of())? }
+    } catch {
+        std.sys.IoError { .. } => return 1
+    }
+    say("the code works once, for 10 minutes. Host: $host port: ${a.port}")
+    0
+}
+
+priv fn cloud_of(a: Args, device: std.json.Value) -> Option<Cloud> needs { std.sys.Fs } {
+    let .Some(session) = load_session(a.dir) else { return .None }
+    let place = field_str(device, "region")
+    if !known_region(place) { return .None }
+    .Some(Cloud { dir: a.dir.clone(), session: session, place: place, did: field_str(device, "did"), model: field_str(device, "model"), base: a.cloud.clone(), seconds: if a.cloud.len() > 0 { a.cloud_timeout } else { 20u64 } })
+}
+
+priv fn loopback_base(s: str) -> bool {
+    if !s.starts_with("http://127.0.0.1:") { return false }
+    port_of(s[17..s.len()].clone()).is_some()
+}
+
+/// The robot of devices.json that probe.py would pick.
+priv fn pick_device(dir: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let .Some(list) = read_json("$dir/devices.json") else { return .None }
+    let found: Option<std.json.Value> = .None
+    for i in 0..list.len() {
+        let .Some(d) = list.at_view(i) else { continue }
+        if field_str(d, "model") != "xiaomi.vacuum.ov42gl" { continue }
+        if found.is_none() || field_bool(d, "online") { found = .Some(d.to_owned()) }
+    }
+    found
+}
+
+/// Only an address of the home network, like probe.py.
+priv fn private_ip(a: std.sys.SocketAddr) -> bool {
+    let .Some(ip) = ipv4(a.text()) else { return false }
+    let o = ip.octets()
+    o[0] == 10 || o[0] == 127 || o[0] == 192 && o[1] == 168 || o[0] == 172 && o[1] >= 16 && o[1] < 32 || o[0] == 169 && o[1] == 254
+}
+
+priv fn ipv4(with_port: str) -> Option<std.sys.Ipv4Addr> {
+    try { .Some(std.sys.Ipv4Addr.parse(with_port.split(":")[0])?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn serve_command(a: Args) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Signals } {
+    if a.dir == ".cache/demo" && !private_dir(".cache") { return 1 }
+    if !private_dir(a.dir) {
+        say("cannot use ${a.dir}")
+        return 1
+    }
+    let lock = try { std.sys.Fs.try_lock_path("${a.dir}/server")? } catch { std.sys.IoError { .. } => .None }
+    let .Some(held) = move lock else {
+        say("another relay is using ${a.dir}")
+        return 1
+    }
+    defer std.sys.Fs.Lock.release(move held)
+    let .Some(journal) = Journal.load(a.dir) else {
+        say("orders.json cannot be read; move it away only if no order is pending")
+        return 1
+    }
+    let app = App { dir: a.dir.clone(), demo: a.demo, cloud: .None, journal: journal }
+    let options = Options { listen: a.local_port.to_u16(), robot: .None, token: [] }
+    app.plans = load_plans(a.dir)
+    if a.demo {
+        app.can = []
+        for i in 0..18u64 { app.can.push(ACTIONS[i].clone()) }
+    } else {
+        app.can = enabled_actions(a.dir)
+        if a.cloud.len() > 0 && !loopback_base(a.cloud) {
+            say("--cloud only takes http://127.0.0.1:PORT (a fake cloud)")
+            return 1
+        }
+        let .Some(device) = pick_device(a.dir) else {
+            say("no xiaomi.vacuum.ov42gl in devices.json: run tools/probe.py find")
+            return 1
+        }
+        app.cloud = cloud_of(a, device)
+        // For the tests, and only with their fake cloud: no waiting between reads.
+        if a.brisk && a.cloud.len() > 0 {
+            app.brisk = true
+            app.watch.settle_ms = 1000
+        }
+        if app.cloud.is_none() {
+            say("no usable session.json: run tools/probe.py login")
+            return 1
+        }
+        let .Some(token) = unhex(field_str(device, "token")) else {
+            say("no local token for this robot")
+            return 1
+        }
+        let where = if a.robot.len() > 0 { a.robot.clone() } else { "${field_str(device, "ip")}:54321" }
+        let address = try { Option.Some(std.sys.SocketAddr.parse(where)?) } catch { std.Malformed { .. } => .None }
+        let .Some(robot) = address else {
+            say("the robot address is not IP:PORT")
+            return 1
+        }
+        if token.len() != 16 || !private_ip(robot) {
+            say("the robot needs a 16-byte token and an address of the home network")
+            return 1
+        }
+        options.robot = .Some(robot)
+        options.token = token
+    }
+
+    let front: Vec<Proc> = Vec.new_linear<Proc>()
+    defer Vec.drain_with(move front) { move p => drop_proc(move p) }
+    if !a.plain {
+        if !ensure_cert(a.dir) {
+            say("cannot make the certificate")
+            return 1
+        }
+        try {
+            let child = start_front(a.dir, a.bind, a.port, a.local_port)?
+            front.push_linear(Proc { slot: 2, child: move child, out: std.bytes.Bytes.new() })
+        } catch {
+            std.sys.IoError { .. } => {
+                say("cannot start the TLS front (socat)")
+                return 1
+            }
+        }
+        say("TLS on ${a.bind}:${a.port}, certificate pin ${cert_pin(a.dir)}")
+    }
+    if a.demo { say("DEMO: invented robot, nothing is real. Data in ${a.dir}") }
+    try {
+        // A dead front is a failure, so that systemd starts the relay again.
+        if event_loop(mut app, options, mut front)? { 1 } else { 0 }
+    } catch {
+        std.sys.IoError { .. } => {
+            say("cannot listen or poll (is the port taken?)")
+            1
+        }
+    }
+}
+
+priv fn run_command(a: Args) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Signals } {
+    if a.command == "serve" || a.command == "demo" { return serve_command(a) }
+    if a.command == "pair" { return pair_command(a) }
+    if a.command == "phones" {
+        for p in load_phones(a.dir) {
+            try { std.sys.Stdio.write_out(bytes_of("${p.name}\n").view_of())? } catch { std.sys.IoError { .. } => return 1 }
+        }
+        return 0
+    }
+    if a.command == "forget" {
+        if forget_phone(a.dir, a.name) {
+            say("forgotten")
+            return 0
+        }
+        say("no phone with that name")
+        return 1
+    }
+    try { std.sys.Stdio.write_out(bytes_of(USAGE).view_of())? } catch { std.sys.IoError { .. } => {} }
+    2
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let argv = std.os.args()
+    let .Some(args) = parse_args(argv.view_of()) else {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    run_command(args)
+}

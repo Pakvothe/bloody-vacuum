@@ -1,0 +1,300 @@
+/// `GET /v1/state` turned into tab separated lines, and the choices that depend on it.
+namespace vacuum
+
+priv fn line(mut out: str, key: str, value: str) {
+    out.push(key)
+    out.push("\t")
+    out.push(value)
+    out.push("\n")
+}
+
+priv fn number(mut out: str, key: str, v: std.json.Value) {
+    let n: i64 = int_of(v, -1)
+    line(mut out, key, "$n")
+}
+
+/// Settings arrive as numbers; names are accepted too.
+priv fn choice(v: std.json.Value, names: [str], first: i64) -> i64 {
+    if v.as_str() is .Some(s) {
+        let k: str = key_of(s)
+        for i in 0..names.len() {
+            if names[i] == k { return first + i.to_i64() }
+        }
+    }
+    int_of(v, -1)
+}
+
+priv fn activity(s: str) -> str {
+    let k: str = key_of(s)
+    for name in ["idle", "cleaning", "paused", "returning", "charging", "station", "error"] {
+        if name == k { return k }
+    }
+    "unknown"
+}
+
+/// Seconds or milliseconds since 1970; anything else is no time.
+priv fn millis(v: std.json.Value) -> i64 {
+    let n: i64 = int_of(v, 0)
+    if n <= 0 { 0 } else if n < 100000000000 { n * 1000 } else { n }
+}
+
+priv fn station_task(v: std.json.Value) -> i64 {
+    if v.is_null() { return 0 }
+    if v.as_str() is .Some(s) {
+        let k: str = key_of(s)
+        if k == "" || k == "none" || k == "idle" { return 0 }
+        if k.contains("dry") { return 1 }
+        if k.contains("dust") || k.contains("empty") { return 2 }
+        if k.contains("wash") { return 3 }
+        return 9
+    }
+    let n: i64 = int_of(v, 0)
+    if n >= 0 && n <= 3 { n } else { 9 }
+}
+
+/// -1 unknown, 0 fine, 1 needs a hand (clean water empty, dirty water full).
+priv fn tank(v: std.json.Value) -> i64 {
+    if v.as_str() is .Some(s) {
+        let k: str = key_of(s)
+        if k == "ok" || k == "fine" || k == "normal" { return 0 }
+        if k == "empty" || k == "full" || k == "missing" { return 1 }
+        return -1
+    }
+    let n: i64 = int_of(v, -1)
+    if n < 0 { -1 } else if n == 0 { 0 } else { 1 }
+}
+
+priv fn weekday(v: std.json.Value) -> Option<u32> {
+    if v.as_str() is .Some(s) {
+        let k: str = key_of(s)
+        let names = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+        for i in 0..names.len() {
+            if k.starts_with(names[i]) { return .Some(i.to_u32()) }
+        }
+        return .None
+    }
+    // 1 Monday to 7 Sunday; 0 is Sunday too.
+    let n: i64 = int_of(v, -1)
+    if n == 0 { .Some(6) } else if n >= 1 && n <= 7 { .Some((n - 1).to_u32()) } else { .None }
+}
+
+priv fn weekdays(v: std.json.Value) -> u32 {
+    let mask: u32 = 0
+    for i in 0..items(v) {
+        if weekday(item(v, i)) is .Some(d) { mask |= 1u32 << d }
+    }
+    mask
+}
+
+priv fn ids(v: std.json.Value) -> str {
+    let out: str = ""
+    for i in 0..items(v) {
+        let id: str = id_of(item(v, i))
+        if id.is_empty() { continue }
+        if !out.is_empty() { out.push(",") }
+        out.push(id)
+    }
+    out
+}
+
+/// One step of a saved plan as `rooms mode suction water times path dust wash`, or nothing when the app cannot show it.
+priv fn step_values(v: std.json.Value) -> Option<str> {
+    let list = field(v, "rooms")
+    if !list.is_array() || list.len() > 64 { return .None }
+    let rooms: str = ""
+    for i in 0..list.len() {
+        let .Some(n) = whole(item(list, i), 0, 1000000000000000) else { return .None }
+        if i > 0 { rooms.push(",") }
+        rooms.push("$n")
+    }
+    let .Some(mode) = whole(field(v, "mode"), 1, 4) else { return .None }
+    let .Some(suction) = whole(field(v, "suction"), 1, 4) else { return .None }
+    let .Some(water) = whole(field(v, "water"), 0, 3) else { return .None }
+    let .Some(times) = whole(field(v, "times"), 1, 3) else { return .None }
+    let .Some(path) = whole(field(v, "path"), 1, 3) else { return .None }
+    let .Some(dust) = field(v, "dust").as_bool() else { return .None }
+    let .Some(wash) = field(v, "wash").as_bool() else { return .None }
+    let d: u8 = if dust { 1 } else { 0 }
+    let w: u8 = if wash { 1 } else { 0 }
+    .Some("$rooms\t$mode\t$suction\t$water\t$times\t$path\t$d\t$w")
+}
+
+/// The `step` lines that follow a plan: all of its steps or none, so that a plan is never saved half read.
+priv fn plan_steps(mut out: str, v: std.json.Value) {
+    if !v.is_array() || v.len() == 0 || v.len() > 5 { return }
+    let steps: Vec<str> = []
+    for i in 0..v.len() {
+        let .Some(values) = step_values(item(v, i)) else { return }
+        steps.push(values)
+    }
+    for s in steps { line(mut out, "step", s) }
+}
+
+pub fn read_state(text: str) -> str fails { Error } {
+    let s = parse(text)?
+    let version = field(s, "version")
+    if !s.is_object() || !version.is_number() { fail .Bad }
+    let out: str = ""
+    line(mut out, "v", "${int_of(version, 0)}")
+    line(mut out, "online", "${int_of(field(s, "online"), 0)}")
+    line(mut out, "stale", "${int_of(field(s, "stale"), 0)}")
+    line(mut out, "at", "${millis(field(s, "at"))}")
+    line(mut out, "activity", activity(text_of(field(s, "activity"))))
+    line(mut out, "statusKey", key_of(text_of(field(s, "statusText"))))
+    number(mut out, "battery", field(s, "battery"))
+    line(mut out, "charging", "${int_of(field(s, "charging"), 0)}")
+    let tenths: i64 = if float_of(field(s, "area_m2")) is .Some(a) { (a * 10.0 + 0.5).to_i64() } else { -1 }
+    line(mut out, "area", "$tenths")
+    number(mut out, "minutes", field(s, "minutes"))
+    number(mut out, "progress", field(s, "progress"))
+    let fault: str = text_of(field(s, "fault"))
+    line(mut out, "fault", if fault == "0" || fault == "none" { "" } else { fault })
+    line(mut out, "mode", "${choice(field(s, "mode"), ["vacuum", "mop", "both", "vacuumthenmop"], 1)}")
+    line(mut out, "suction", "${choice(field(s, "suction"), ["silent", "basic", "strong", "full"], 1)}")
+    line(mut out, "water", "${choice(field(s, "water"), ["off", "low", "medium", "high"], 0)}")
+    number(mut out, "times", field(s, "times"))
+    number(mut out, "volume", field(s, "volume"))
+    let dnd = field(s, "dnd")
+    number(mut out, "dnd", if dnd.is_object() { field(dnd, "on") } else { dnd })
+    let station = field(s, "station")
+    if station.is_object() {
+        let dry: i64 = int_of(field(station, "dryLeftMin"), -1)
+        line(mut out, "station", "${station_task(field(station, "task"))}\t${int_of(field(station, "progress"), -1)}\t$dry\t${tank(field(station, "clean"))}\t${tank(field(station, "dirty"))}")
+    }
+    if field(s, "settings") is .Object { keys, values } {
+        for i in 0..std.num.min(keys.len(), 64) {
+            let v = values[i].clone()
+            let kind: str = if v.is_bool() { "b" } else { "n" }
+            if v.is_bool() || v.is_number() { line(mut out, "setting", "${clean(keys[i])}\t${int_of(v, 0)}\t$kind") }
+        }
+    }
+    let supplies = field(s, "supplies")
+    for i in 0..items(supplies) {
+        let x = item(supplies, i)
+        let id: str = text_of(field(x, "id"))
+        if !id.is_empty() { line(mut out, "supply", "$id\t${int_of(field(x, "percent"), -1)}\t${int_of(field(x, "hoursLeft"), -1)}") }
+    }
+    let rooms = field(s, "rooms")
+    for i in 0..items(rooms) {
+        let x = item(rooms, i)
+        let id: str = id_of(field(x, "id"))
+        if !id.is_empty() { line(mut out, "room", "$id\t${text_of(field(x, "name"))}") }
+    }
+    let plans = field(s, "plans")
+    for i in 0..items(plans) {
+        let x = item(plans, i)
+        let id: str = id_of(field(x, "id"))
+        if id.is_empty() { continue }
+        line(mut out, "plan", "$id\t${text_of(field(x, "name"))}\t${ids(field(x, "rooms"))}\t${int_of(field(x, "own"), 0)}")
+        plan_steps(mut out, field(x, "steps"))
+    }
+    let schedules = field(s, "schedules")
+    for i in 0..items(schedules) {
+        let x = item(schedules, i)
+        let id: str = id_of(field(x, "id"))
+        if id.is_empty() { continue }
+        let plan = field(x, "plan")
+        let plan_id: str = if plan.is_object() { id_of(field(plan, "id")) } else { id_of(plan) }
+        let when: str = "${weekdays(field(x, "days"))}\t${int_of(field(x, "repeat"), 0)}\t${int_of(field(x, "hour"), -1)}\t${int_of(field(x, "minute"), -1)}"
+        line(mut out, "schedule", "$id\t${int_of(field(x, "on"), 0)}\t$when\t$plan_id")
+    }
+    let can = field(s, "can")
+    for i in 0..items(can) {
+        let name: str = text_of(item(can, i))
+        if !name.is_empty() { line(mut out, "can", name) }
+    }
+    out
+}
+
+/// Whether `can` lets the app offer an action; for `set`, one name or all of them.
+pub fn allowed(can: Vec<str>, action: str, name: str) -> bool {
+    for c in can {
+        if name.is_empty() {
+            if c == action { return true }
+        } else if c == action || c == "$action:$name" || c == "$action.$name" || c == "${action}_$name" {
+            return true
+        }
+    }
+    false
+}
+
+/// The base station can only be stopped while drying (1) or washing (3); -1 is a station not reported.
+pub fn stoppable(task: i64) -> bool {
+    task == -1 || task == 1 || task == 3
+}
+
+/// A job that goes on although the robot is charging or at the base: it recharges or washes and continues.
+priv fn mid_job(status_key: str) -> bool {
+    for k in ["breakcharging", "goingtochargebreak", "multitaskrecharge", "goingtowash", "washbreak"] {
+        if k == status_key { return true }
+    }
+    false
+}
+
+/// One robot process at a time: whether something is running, so that nothing else may be started. `task` is the base
+/// station's: 1 drying, 2 emptying, 3 washing.
+pub fn busy(activity: str, task: i64, status_key: str) -> bool {
+    activity == "cleaning" || activity == "paused" || activity == "returning" || activity == "station"
+        || (task >= 1 && task <= 3) || mid_job(status_key)
+}
+
+/// The order buttons of the main screen, the highlighted one first. `selected` is how many rooms are marked.
+/// While something runs they only control it; emptying the dust ends by itself.
+pub fn buttons(activity: str, online: bool, can: Vec<str>, selected: u64, task: i64, status_key: str) -> str {
+    if !online { return "" }
+    let start: str = if selected > 0 { "clean_rooms" } else { "start" }
+    let wanted: Vec<str> = if activity == "cleaning" {
+        ["pause", "dock", "stop"]
+    } else if activity == "paused" {
+        ["resume", "dock", "stop"]
+    } else if activity == "returning" {
+        ["pause", "stop"]
+    } else if activity == "error" {
+        ["resume", "dock"]
+    } else if busy(activity, task, status_key) {
+        let way_out: Vec<str> = []
+        if task == 1 || task == 3 || (task == -1 && activity == "station") { way_out.push("stop_station") }
+        // A job on its way to or at the base, and a base that does not say what it is at, can be ended.
+        if mid_job(status_key) || (activity == "station" && (task == 0 || task > 3)) { way_out.push("stop") }
+        way_out
+    } else if activity == "idle" {
+        [start, "dock"]
+    } else if activity == "charging" {
+        [start]
+    } else {
+        [start, "pause", "dock"]
+    }
+    let out: str = ""
+    for w in wanted {
+        if !allowed(can, w, "") { continue }
+        if !out.is_empty() { out.push(",") }
+        out.push(w)
+    }
+    out
+}
+
+/// How old something is, as `unit count`: 0 just now, 1 minutes, 2 hours, 3 days.
+pub fn age(now: i64, at: i64) -> str {
+    if at <= 0 { return "-1 0" }
+    let s: i64 = std.num.max(0, (now - at) / 1000)
+    if s < 60 { "0 0" } else if s < 3600 { "1 ${s / 60}" } else if s < 172800 { "2 ${s / 3600}" } else { "3 ${s / 86400}" }
+}
+
+/// What the relay noticed while nobody was looking, oldest first. A kind this app does not know is left out.
+pub fn news(text: str) -> str fails { Error } {
+    let v = parse(text)?
+    let last = field(v, "last")
+    if !v.is_object() || !last.is_number() { fail .Bad }
+    let out: str = ""
+    line(mut out, "last", "${int_of(last, 0)}")
+    line(mut out, "busy", "${int_of(field(v, "busy"), 0)}")
+    let list = field(v, "news")
+    for i in 0..std.num.min(items(list), 100) {
+        let x = item(list, i)
+        let kind: str = text_of(field(x, "kind"))
+        let kinds: Vec<str> = "error water_empty water_full dust_bag finished scheduled".split(" ")
+        if !kinds.contains(kind) { continue }
+        line(mut out, "news", "${int_of(field(x, "id"), 0)}\t$kind\t${int_of(field(x, "at"), 0)}\t${int_of(field(x, "value"), 0)}\t${int_of(field(x, "minutes"), 0)}\t${text_of(field(x, "name"))}")
+    }
+    out
+}

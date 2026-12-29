@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="copied">Copiado</string>
+    <string name="settings">Ajustes</string>
+    <string name="about">Acerca de</string>
+    <string name="about_by">Desarrollada por Fran (Pakvothe)</string>
+    <string name="about_github">Ver en GitHub</string>
+    <string name="b_close">Cerrar</string>
+    <string name="b_back">Volver</string>
+    <string name="b_more">Más</string>
+    <string name="b_theme">Tema</string>
+    <string name="b_language">Idioma</string>
+    <string name="b_auto">Automático</string>
+    <string name="b_light">Claro</string>
+    <string name="b_dark">Oscuro</string>
+    <string name="ok">OK</string>
+</resources>

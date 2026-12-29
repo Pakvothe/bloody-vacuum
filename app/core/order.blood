@@ -1,0 +1,275 @@
+/// What the app sends: orders, and pairing.
+namespace vacuum
+
+priv const ACTIONS: str = "start pause resume stop dock locate clean_rooms run_plan set empty_dust wash_mop dry_mop stop_station schedule_on plan_save plan_delete schedule_save schedule_delete"
+
+priv fn quoted(s: str) -> str {
+    let v: std.json.Value = .Str { value: s.clone() }
+    v.encode()
+}
+
+priv fn hex(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
+    }
+    true
+}
+
+priv fn uuid(s: str) -> bool {
+    if s.len() != 36 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if b != '-' { return false }
+        } else if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn keys_of(action: str) -> Vec<str> {
+    if action == "clean_rooms" { ["rooms", "times", "suction", "water", "mode"] }
+    else if action == "run_plan" { ["plan"] }
+    else if action == "set" { ["name", "value"] }
+    else if action == "schedule_on" { ["schedule", "on"] }
+    else if action == "plan_save" { ["plan", "name", "steps"] }
+    else if action == "plan_delete" { ["plan"] }
+    else if action == "schedule_save" { ["schedule", "plan", "days", "hour", "minute", "repeat", "on"] }
+    else if action == "schedule_delete" { ["schedule"] }
+    else { [] }
+}
+
+priv const MAX_PLAN_STEPS: u64 = 5
+priv const MAX_STEP_ROOMS: u64 = 64
+priv const MAX_NAME_BYTES: u64 = 21
+
+/// A whole number written as one, within `low..=high`.
+pub fn whole(v: std.json.Value, low: i64, high: i64) -> Option<i64> {
+    if !v.is_number() { return .None }
+    let .Some(n) = v.as_i64() else { return .None }
+    if n < low || n > high { .None } else { .Some(n) }
+}
+
+priv fn number_in(v: std.json.Value, low: i64, high: i64) -> str fails { Error } {
+    let .Some(n) = whole(v, low, high) else { fail .Bad }
+    "$n"
+}
+
+priv fn flag(v: std.json.Value) -> str fails { Error } {
+    let .Some(b) = v.as_bool() else { fail .Bad }
+    if b { "true" } else { "false" }
+}
+
+/// A list of numbers in `low..=high`, none twice.
+priv fn numbers(v: std.json.Value, low: i64, high: i64, most: u64) -> str fails { Error } {
+    if !v.is_array() || v.len() > most { fail .Bad }
+    let seen: Vec<i64> = []
+    let out: str = "["
+    for i in 0..v.len() {
+        let .Some(n) = whole(item(v, i), low, high) else { fail .Bad }
+        if seen.contains(n) { fail .Bad }
+        seen.push(n)
+        if i > 0 { out.push(",") }
+        out.push("$n")
+    }
+    out.push("]")
+    out
+}
+
+/// One step of a plan: exactly the eight keys of the contract.
+priv fn step(v: std.json.Value) -> str fails { Error } {
+    if v is .Object { keys, values } {
+        if keys.len() != 8 || values.len() != 8 { fail .Bad }
+    } else {
+        fail .Bad
+    }
+    let rooms: str = numbers(field(v, "rooms"), 0, 1000000000000000, MAX_STEP_ROOMS)?
+    let mode: str = number_in(field(v, "mode"), 1, 4)?
+    let suction: str = number_in(field(v, "suction"), 1, 4)?
+    let water: str = number_in(field(v, "water"), 0, 3)?
+    let times: str = number_in(field(v, "times"), 1, 3)?
+    let path: str = number_in(field(v, "path"), 1, 3)?
+    let dust: str = flag(field(v, "dust"))?
+    let wash: str = flag(field(v, "wash"))?
+    "{\"rooms\":$rooms,\"mode\":$mode,\"suction\":$suction,\"water\":$water,\"times\":$times,\"path\":$path,\"dust\":$dust,\"wash\":$wash}"
+}
+
+priv fn plan_name(v: std.json.Value) -> str fails { Error } {
+    let .Some(s) = v.as_str() else { fail .Bad }
+    if s.is_empty() || s.len() > MAX_NAME_BYTES { fail .Bad }
+    for c in s.chars() {
+        if c < 32 || (c >= 127 && c < 160) { fail .Bad }
+    }
+    quoted(s)
+}
+
+/// The value of one key of the orders that save and delete, checked and written again.
+priv fn saved(action: str, key: str, v: std.json.Value) -> str fails { Error } {
+    let most: i64 = 1000000000000000
+    if key == "name" {
+        plan_name(v)?
+    } else if key == "steps" {
+        if !v.is_array() || v.len() == 0 || v.len() > MAX_PLAN_STEPS { fail .Bad }
+        let out: str = "["
+        for i in 0..v.len() {
+            if i > 0 { out.push(",") }
+            out.push(step(item(v, i))?)
+        }
+        out.push("]")
+        out
+    } else if key == "days" {
+        let out: str = numbers(v, 1, 7, 7)?
+        if out == "[]" { fail .Bad }
+        out
+    } else if key == "hour" {
+        number_in(v, 0, 23)?
+    } else if key == "minute" {
+        number_in(v, 0, 59)?
+    } else if key == "repeat" || key == "on" {
+        flag(v)?
+    } else if key == "plan" {
+        // 0 is a new plan; a schedule always runs one that exists.
+        number_in(v, if action == "plan_save" { 0 } else { 1 }, most)?
+    } else {
+        number_in(v, if action == "schedule_save" { 0 } else { 1 }, most)?
+    }
+}
+
+/// Input lines: action, order id, then `key=json`. Output: the body of `POST /v1/do`.
+pub fn order(text: str) -> str fails { Error } {
+    let lines: Vec<str> = text.split("\n")
+    if lines.len() < 2 { fail .Bad }
+    let action: str = lines[0].clone()
+    let actions: Vec<str> = ACTIONS.split(" ")
+    let known: bool = actions.contains(action.clone())
+    if !known || !uuid(lines[1]) { fail .Bad }
+    let keys = keys_of(action)
+    let strict: bool = action.starts_with("plan_") || action == "schedule_save" || action == "schedule_delete"
+    let out: str = "{\"id\":${quoted(lines[1])},\"action\":${quoted(action)}"
+    let seen: Vec<str> = []
+    for i in 2..lines.len() {
+        if lines[i].is_empty() { continue }
+        let cut: u64 = lines[i].find("=") catch { _ => fail .Bad }
+        let key: str = lines[i][0..cut].clone()
+        let value: str = lines[i][cut + 1..lines[i].len()].clone()
+        if !keys.contains(key.clone()) || seen.contains(key.clone()) { fail .Bad }
+        let v = parse(value)?
+        if v.is_object() || v.is_null() { fail .Bad }
+        let written: str = if strict { saved(action, key, v)? } else { v.encode() }
+        out.push(",${quoted(key)}:$written")
+        seen.push(key)
+    }
+    let needed: u64 = if action == "clean_rooms" || action == "run_plan" { 1 } else { keys.len() }
+    for i in 0..needed {
+        if !seen.contains(keys[i].clone()) { fail .Bad }
+    }
+    out.push("}")
+    out
+}
+
+/// `result TAB reason` of an order's answer; anything unreadable counts as unsure.
+pub fn order_result(text: str) -> str {
+    let v = parse(text) catch { Error.Bad => return "unsure\t" }
+    let result: str = text_of(field(v, "result"))
+    let reason: str = text_of(field(v, "reason"))
+    if result == "done" || result == "accepted" || result == "refused" { "$result\t$reason" } else { "unsure\t$reason" }
+}
+
+priv fn host_ok(s: str) -> bool {
+    if s.is_empty() || s.len() > 253 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok: bool = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '-' || b == ':'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn without(s: str, drop: [str]) -> str {
+    let out: str = s.trim()
+    for d in drop { out = out.replace(d, "") }
+    out
+}
+
+/// Checks what was typed or scanned. Output lines: host, port, pin (64 lower hex), code.
+pub fn pairing(host: str, port: str, pin: str, code: str) -> str fails { Error } {
+    let h: str = without(host, ["[", "]"])
+    let p: u64 = std.num.parse_u64(port.trim()) catch { _ => fail .Bad }
+    let lower: str = ""
+    for c in without(pin, [":", " ", "-"]).chars() {
+        if c > 127 { fail .Bad }
+        std.text.push_char(mut lower, if c >= 'A' && c <= 'F' { std.text.Char(c + 32) } else { c })
+    }
+    let k: str = code.trim().clone()
+    if h.split(":").len() == 2 { fail .Bad }
+    if !host_ok(h) || p == 0 || p > 65535 || lower.len() != 64 || !hex(lower) { fail .Bad }
+    if k.len() < 16 || k.len() > 128 || clean(k) != k || k.contains(" ") { fail .Bad }
+    "$h\n$p\n$lower\n$k"
+}
+
+priv fn unhex(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { .Some(b - '0') }
+    else if b >= 'a' && b <= 'f' { .Some(b - 'a' + 10) }
+    else if b >= 'A' && b <= 'F' { .Some(b - 'A' + 10) }
+    else { .None }
+}
+
+priv fn percent(s: str) -> str fails { Error } {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '%' {
+            if i + 2 >= s.len() { fail .Bad }
+            let .Some(hi) = unhex(s.byte(i + 1)) else { fail .Bad }
+            let .Some(lo) = unhex(s.byte(i + 2)) else { fail .Bad }
+            out.push_byte(hi * 16 + lo)
+            i += 3
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    out.to_str() catch { _ => fail .Bad }
+}
+
+/// `bloodyvacuum://pair?host=..&port=..&pin=..&code=..`
+pub fn pair_link(link: str) -> str fails { Error } {
+    let start: str = "bloodyvacuum://pair?"
+    let text: str = link.trim().clone()
+    if !text.starts_with(start) || text.len() > 1000 { fail .Bad }
+    let host: str = ""
+    let port: str = ""
+    let pin: str = ""
+    let code: str = ""
+    let query: str = text[start.len()..text.len()].clone()
+    for part in query.split("&") {
+        let cut: u64 = part.find("=") catch { _ => fail .Bad }
+        let value: str = percent(part[cut + 1..part.len()])?
+        let key: str = part[0..cut].clone()
+        if key == "host" { host = value }
+        else if key == "port" { port = value }
+        else if key == "pin" { pin = value }
+        else if key == "code" { code = value }
+    }
+    pairing(host, port, pin, code)?
+}
+
+pub fn pair_body(code: str, name: str) -> str {
+    let n: str = clean(name.trim())
+    let shown: str = if n.is_empty() { "Android" } else if n.len() > 40 { n[0..n.floor_char_boundary(40)].clone() } else { n.clone() }
+    "{\"code\":${quoted(code)},\"name\":${quoted(shown)}}"
+}
+
+/// The phone's secret from the answer to pairing: printable, no spaces, so it fits a header.
+pub fn pair_secret(text: str) -> str fails { Error } {
+    let s: str = field(parse(text)?, "secret").as_str() ?? ""
+    if s.len() < 16 || s.len() > 256 { fail .Bad }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b <= 32 || b >= 127 { fail .Bad }
+    }
+    s
+}

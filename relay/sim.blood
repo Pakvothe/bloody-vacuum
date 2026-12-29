@@ -1,0 +1,289 @@
+/// Demo mode: an invented robot, rooms and map. Nothing here talks to anything.
+namespace relay
+
+priv const SIM_W: i64 = 120
+priv const SIM_H: i64 = 90
+
+pub struct Sim {
+    props: Props
+    clock: u64 = 0
+    progress: u64 = 0
+    wait: u64 = 0
+    drain: u64 = 0
+    /// What get-user-define would answer, by plan.
+    cfgs: Vec<(i64, str)> = []
+}
+
+priv fn int(mut p: Props, siid: u64, piid: u64, v: i64) { p.put(siid, piid, Val.Int { v: v }) }
+
+priv fn string(mut p: Props, siid: u64, piid: u64, v: str) { p.put(siid, piid, Val.Text { v: v.clone() }) }
+
+pub fn Sim.new() -> Sim {
+    let p = Props {}
+    int(mut p, 2, 2, 2)
+    int(mut p, 2, 3, 0)
+    int(mut p, 2, 4, 3)
+    int(mut p, 2, 6, 0)
+    int(mut p, 2, 7, 0)
+    int(mut p, 2, 8, 1)
+    int(mut p, 2, 9, 2)
+    int(mut p, 2, 10, 2)
+    string(mut p, 2, 16, "{\"rooms\":[{\"id\":10,\"name\":\"Kitchen\"},{\"id\":11,\"name\":\"Living room\"},{\"id\":12,\"name\":\"Bedroom\"},{\"id\":13,\"name\":\"Study\"}]}")
+    string(mut p, 2, 18, "")
+    string(mut p, 2, 19, "{\"id\":[1785851231,1785851299],\"on\":[1,0],\"week\":[170,193],\"time\":[2350,5120],\"clean_conf\":[{\"mode\":7,\"cid\":1785850001},{\"mode\":7,\"cid\":1785850003}]}")
+    string(mut p, 2, 42, "{\"user_labels\":[{\"id\":1785850001,\"name\":\"After dinner\",\"room_ids\":[10,11]},{\"id\":1785850002,\"name\":\"Bedrooms, quiet\",\"room_ids\":[12,13]},{\"id\":1785850003,\"name\":\"Everything\",\"room_ids\":[]}]}")
+    for piid in [20u64, 23, 28, 32, 34] { int(mut p, 2, piid, 1) }
+    int(mut p, 2, 74, 2)
+    int(mut p, 2, 89, 0)
+    int(mut p, 2, 90, 0)
+    int(mut p, 2, 97, 0)
+    int(mut p, 2, 98, 0)
+    int(mut p, 3, 1, 87)
+    int(mut p, 3, 2, 1)
+    int(mut p, 4, 2, 50)
+    int(mut p, 5, 1, 0)
+    int(mut p, 11, 1, 1)
+    let parts: [(u64, i64, i64); 6] = [(9, 64, 96), (12, 78, 281), (13, 55, 110), (14, 91, 136), (18, 40, 48), (19, 83, 75)]
+    for i in 0..6u64 {
+        let (siid, percent, hours) = parts[i]
+        int(mut p, siid, 1, percent)
+        int(mut p, siid, if siid == 18 { 4 } else { 2 }, hours)
+    }
+    let names = "[\"mode\",\"mop\",\"fan\",\"water\",\"clean_count\",\"more\",\"ai\",\"clean_path\",\"mode_data\"]"
+    let cfgs: Vec<(i64, str)> = [
+        (1785850001, "[$names,[3,3,3,1,1,3,0,2,[10,11]]]"),
+        (1785850002, "[$names,[3,1,1,0,1,1,0,1,[12,13]]]"),
+        (1785850003, "[$names,[1,4,2,1,1,3,0,2,[]]]"),
+    ]
+    Sim { props: p, cfgs: cfgs }
+}
+
+pub fn Sim.apply(mut s: Sim, step: Step) {
+    if step.write {
+        s.props.put(step.siid, step.iid, step.value.clone())
+        return
+    }
+    let state = s.props.int(2, 2) ?? 0
+    let siid = step.siid
+    let aiid = step.iid
+    if siid == 2 && (aiid == 1 || aiid == 16) {
+        if state != 4 && state != 5 {
+            s.progress = 0
+            int(mut s.props, 2, 6, 0)
+            int(mut s.props, 2, 7, 0)
+            int(mut s.props, 2, 89, 0)
+        }
+        int(mut s.props, 2, 2, 4)
+        int(mut s.props, 3, 2, 2)
+        string(mut s.props, 2, 18, "")
+    } else if siid == 2 && aiid == 7 && state == 4 {
+        int(mut s.props, 2, 2, 5)
+    } else if siid == 2 && aiid == 8 && state == 5 {
+        int(mut s.props, 2, 2, 4)
+    } else if siid == 2 && aiid == 2 {
+        int(mut s.props, 2, 2, 1)
+    } else if siid == 3 && aiid == 1 && state != 2 && state != 14 {
+        int(mut s.props, 2, 2, 6)
+        s.wait = 5
+    } else if siid == 2 && aiid >= 18 && aiid <= 20 {
+        int(mut s.props, 2, 2, 14)
+        let mode: i64 = if aiid == 18 { 2 } else if aiid == 19 { 3 } else { 1 }
+        string(mut s.props, 2, 18, "{\"mode\":$mode,\"progress\":0}")
+        if mode == 1 { int(mut s.props, 2, 90, 180) }
+        s.wait = 8
+    } else if siid == 2 && (aiid == 31 || aiid == 32) {
+        int(mut s.props, 2, 2, 2)
+        string(mut s.props, 2, 18, "")
+        int(mut s.props, 2, 90, 0)
+    } else if siid == 2 && aiid == 42 {
+        int(mut s.props, 2, 2, 4)
+        int(mut s.props, 3, 2, 2)
+        s.progress = 0
+    } else if siid == 2 && (aiid >= 23 && aiid <= 25 || aiid >= 38 && aiid <= 40) {
+        s.save(step)
+    } else if siid == 20 && aiid == 6 {
+        if step.value is .Text { v } {
+            let .Some(asked) = parse_json(bytes_of(v).view_of()) else { return }
+            if schedule_toggled(s.props, field_int(asked, "id") ?? -1, field_int(asked, "on") == .Some(1)) is .Some(text) { string(mut s.props, 2, 19, text) }
+        }
+    }
+}
+
+priv fn put_label(mut out: std.bytes.Bytes, id: i64, name: str, rooms: [i64]) {
+    put_sep(mut out)
+    out.push_byte('{')
+    put_num(mut out, "id", id)
+    put_text(mut out, "name", name)
+    put_key(mut out, "room_ids")
+    out.push_byte('[')
+    for r in rooms {
+        put_sep(mut out)
+        out.push_i64(r)
+    }
+    out.push_str("]}")
+}
+
+/// Adding, changing and deleting plans and schedules.
+priv fn Sim.save(mut s: Sim, step: Step) {
+    let id: i64 = -1
+    let given: Option<std.json.Value> = .None
+    if step.value is .Int { v } { id = v }
+    if step.value is .Text { v } {
+        given = parse_json(bytes_of(v).view_of())
+        if given is .Some(g) {
+            id = field_int(g, "id") ?? -1
+            if g.at_view(0) is .Some(x) { id = as_int(x) ?? -1 }
+        }
+    }
+    if step.iid >= 38 {
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"user_labels\":[")
+        let newest: i64 = 1785850000
+        for p in robot_plans(s.props) {
+            newest = std.num.max(newest, p.id)
+            if p.id != id { put_label(mut out, p.id, p.name, p.rooms.view_of()) }
+        }
+        s.cfgs.retain { c => c.0 != id }
+        if given is .Some(g) {
+            if step.iid == 38 { id = newest + 1 }
+            let rooms: Vec<i64> = []
+            let rows = "[[\"mode\",\"mop\",\"fan\",\"water\",\"clean_count\",\"more\",\"ai\",\"clean_path\",\"mode_data\"]"
+            if g.get_view("user_cfg") is .Some(list) {
+                for i in 0..list.len() {
+                    let .Some(x) = list.at_view(i) else { continue }
+                    let ids = ""
+                    if x.get_view("room_ids") is .Some(some) {
+                        ids = some.encode()
+                        for k in 0..some.len() {
+                            let .Some(y) = some.at_view(k) else { continue }
+                            let r = as_int(y) ?? 0
+                            if !rooms.contains(r) { rooms.push(r) }
+                        }
+                    }
+                    if ids.len() == 0 { ids = "[]" }
+                    rows.push(",[${field_int(x, "mode") ?? 0},${field_int(x, "mop") ?? 0},${field_int(x, "fan_level") ?? 0},${field_int(x, "water_level") ?? 0}")
+                    rows.push(",${field_int(x, "clean_count") ?? 0},${field_int(x, "more") ?? 0},0,${field_int(x, "clean_path") ?? 0},$ids]")
+                }
+            }
+            rows.push("]")
+            put_label(mut out, id, field_str(g, "name"), rooms.view_of())
+            s.cfgs.push((id, rows))
+        }
+        out.push_str("]}")
+        string(mut s.props, 2, 42, finish(move out))
+        return
+    }
+    let list = schedules_of(s.props).filter { x => x.id != id }
+    if step.iid != 25 {
+        if given is .Some(g) {
+            list.push(Schedule { id: id, on: field_int(g, "on") == .Some(1), week: field_int(g, "week") ?? 0, time: field_int(g, "time") ?? 0, plan: field_int(g, "cid") })
+        }
+    }
+    let ids = ""
+    let on = ""
+    let week = ""
+    let time = ""
+    let conf = ""
+    for i in 0..list.len() {
+        let x = list[i]
+        let comma: str = if i == 0 { "" } else { "," }
+        let state: u64 = if x.on { 1 } else { 0 }
+        ids.push("$comma${x.id}")
+        on.push("$comma$state")
+        week.push("$comma${x.week}")
+        time.push("$comma${x.time}")
+        conf.push("$comma{\"mode\":7,\"cid\":${x.plan ?? 0}}")
+    }
+    string(mut s.props, 2, 19, "{\"id\":[$ids],\"on\":[$on],\"week\":[$week],\"time\":[$time],\"clean_conf\":[$conf]}")
+}
+
+/// One simulated second. True when something changed.
+priv fn Sim.second(mut s: Sim) -> bool {
+    let state = s.props.int(2, 2) ?? 0
+    let battery = s.props.int(3, 1) ?? 0
+    s.drain += 1
+    if state == 4 {
+        s.progress = std.num.min(s.progress + 1, 100u64)
+        int(mut s.props, 2, 89, s.progress.to_i64())
+        int(mut s.props, 2, 6, (s.progress * 100 / 3).to_i64())
+        int(mut s.props, 2, 7, (s.progress * 24).to_i64())
+        if s.drain % 5 == 0 && battery > 5 { int(mut s.props, 3, 1, battery - 1) }
+        if s.progress == 100 {
+            int(mut s.props, 2, 2, 6)
+            s.wait = 5
+        }
+        return true
+    }
+    if state == 6 || state == 14 {
+        if s.wait > 0 { s.wait -= 1 }
+        if s.wait == 0 {
+            int(mut s.props, 2, 2, 2)
+            int(mut s.props, 3, 2, 1)
+            int(mut s.props, 2, 90, 0)
+            string(mut s.props, 2, 18, "")
+        } else if state == 14 {
+            let mode: i64 = if station_task(s.props) == "drying" { 1 } else if station_task(s.props) == "emptying" { 2 } else { 3 }
+            string(mut s.props, 2, 18, "{\"mode\":$mode,\"progress\":${(8 - std.num.min(s.wait, 8u64)) * 12}}")
+        }
+        return true
+    }
+    if state == 2 && battery < 100 && s.drain % 5 == 0 {
+        int(mut s.props, 3, 1, battery + 1)
+        return true
+    }
+    false
+}
+
+pub fn Sim.tick(mut s: Sim, now_ms: u64) -> bool {
+    if s.clock == 0 { s.clock = now_ms }
+    let changed = false
+    while now_ms >= s.clock + 1000 {
+        s.clock += 1000
+        if s.second() { changed = true }
+    }
+    changed
+}
+
+priv fn sim_cell(x: i64, y: i64) -> u8 {
+    if x < 4 || y < 4 || x >= SIM_W - 4 || y >= SIM_H - 4 { return 0 }
+    if x == 4 || y == 4 || x == SIM_W - 5 || y == SIM_H - 5 { return 255 }
+    // Two inner walls with doors.
+    if x == 60 && !(y > 18 && y < 28) && !(y > 60 && y < 70) { return 255 }
+    if y == 45 && !(x > 26 && x < 36) && !(x > 84 && x < 94) { return 255 }
+    if x < 60 { if y < 45 { 3 } else { 4 } } else if y < 45 { 5 } else { 6 }
+}
+
+/// The robot's cell along a zigzag through the floor.
+priv fn spot(step: u64) -> (i64, i64) {
+    let row = (step / 12).to_i64()
+    let col = (step % 12).to_i64()
+    let x = if row % 2 == 0 { 10 + col * 9 } else { 10 + (11 - col) * 9 }
+    (x, 10 + row * 8)
+}
+
+/// The demo map in the robot's own JSON shape, so /v1/map takes the same path as a real one.
+pub fn Sim.map_source(s: Sim) -> str {
+    let cells: Vec<u8> = []
+    for y in 0..SIM_H {
+        for x in 0..SIM_W { cells.push(sim_cell(x, y)) }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"width\":$SIM_W,\"height\":$SIM_H,\"resolution\":50,\"origin_x\":-3000,\"origin_y\":-2250,\"map_data\":")
+    put_str(mut out, b64(std.compress.deflate.deflate_zlib(cells.view_of()).view_of()))
+    out.push_str(",\"map_room_info\":[{\"grid_id\":3,\"room_id\":10,\"color\":0},{\"grid_id\":4,\"room_id\":11,\"color\":1},{\"grid_id\":5,\"room_id\":12,\"color\":2},{\"grid_id\":6,\"room_id\":13,\"color\":3}]")
+    out.push_str(",\"have_pile\":true,\"pile_x\":-2600,\"pile_y\":-1900")
+    let state = s.props.int(2, 2) ?? 0
+    if state == 4 || state == 5 || state == 6 {
+        let at = std.num.min(s.progress, 100u64)
+        let points = ""
+        for i in 0..=at {
+            let (x, y) = spot(i)
+            if points.len() > 0 { points.push(",") }
+            points.push("{\"x\":${x * 50 - 3000},\"y\":${y * 50 - 2250}}")
+        }
+        let (x, y) = spot(at)
+        out.push_str(",\"position\":{\"x\":${x * 50 - 3000},\"y\":${y * 50 - 2250}},\"paths\":{\"points\":[$points]}")
+    }
+    out.push_str("}")
+    finish(move out)
+}

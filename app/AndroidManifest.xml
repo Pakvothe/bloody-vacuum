@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="ar.fran.bloody.vacuum">
+    <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Only for scanning the pairing code, asked when the person taps the button. The app works without it. -->
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
+    <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
+
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- For the job that asks the server for news. The second one keeps it after a restart. -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+
+    <application android:name="ar.fran.bloody.BloodyApp" android:localeConfig="@xml/b_locales"
+        android:label="@string/app_name" android:icon="@mipmap/icon" android:theme="@style/Bloody"
+        android:allowBackup="false" android:usesCleartextTraffic="false" android:supportsRtl="false"
+        android:extractNativeLibs="false" android:enableOnBackInvokedCallback="true">
+        <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleTask"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
+            android:windowSoftInputMode="stateHidden|adjustResize">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <!-- The pairing QR code. Anything can send this link, so it only fills a screen that asks. -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="bloodyvacuum" android:host="pair" />
+            </intent-filter>
+        </activity>
+        <service android:name=".Notices" android:permission="android.permission.BIND_JOB_SERVICE" android:exported="false" />
+        <activity android:name=".ScanActivity" android:exported="false" />
+    </application>
+</manifest>

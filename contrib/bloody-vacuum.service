@@ -1,0 +1,42 @@
+# systemd user unit. See relay/README.md: put the relay and its private folder in ~/server/bloody-vacuum and set
+# --bind to this machine's address on the home network.
+[Unit]
+Description=Bloody Vacuum relay
+Documentation=https://github.com/Pakvothe/bloody-vacuum
+StartLimitIntervalSec=0
+
+[Service]
+WorkingDirectory=%h/server/bloody-vacuum
+ExecStart=%h/server/bloody-vacuum/relay serve --bind 192.168.1.10
+Restart=always
+RestartSec=5
+UMask=0077
+MemoryMax=128M
+MemorySwapMax=0
+TasksMax=64
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=%h/server/bloody-vacuum/private
+PrivateTmp=true
+LimitCORE=0
+LimitNOFILE=256
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+PrivateDevices=true
+ProtectProc=invisible
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,84 @@
+/// For the tests only: the pure parts of the relay, one call per line of stdin.
+/// `op hex hex ..` answers a line of hex, `-` for empty, `ERR` when refused.
+namespace relay.tool
+
+priv fn arg(words: [str], i: u64) -> Vec<u8> {
+    if i >= words.len() || words[i] == "-" { return [] }
+    relay.unhex(words[i].clone()) ?? []
+}
+
+priv fn some(v: Option<Vec<u8>>) -> str {
+    let .Some(data) = v else { return "ERR" }
+    if data.len() == 0 { "-" } else { relay.hex(data.view_of()) }
+}
+
+priv fn of_text(v: Option<str>) -> str {
+    let .Some(s) = v else { return "ERR" }
+    some(.Some(relay.bytes_of(s)))
+}
+
+priv fn number(data: [u8]) -> u64 {
+    let n: u64 = 0
+    for c in data {
+        if c >= '0' && c <= '9' && n < 1000000000000 { n = n * 10 + (c - '0').to_u64() }
+    }
+    n
+}
+
+priv fn request(data: [u8]) -> str {
+    match relay.parse_request(data) {
+        .Partial => "partial",
+        .Bad { status } => "bad $status",
+        .Ready { request } => "ready ${request.method} ${request.path} ${request.body.len()}",
+    }
+}
+
+priv fn order(data: [u8]) -> Option<str> {
+    let .Some(o) = relay.parse_order(data) else { return .None }
+    .Some(o.action.clone())
+}
+
+priv fn run(words: [str]) -> str {
+    let a = arg(words, 1)
+    let b = arg(words, 2)
+    let c = arg(words, 3)
+    let d = arg(words, 4)
+    let op = words[0].clone()
+    if op == "miio_enc" { return some(relay.miio_encode(a.view_of(), b.view_of(), number(c.view_of()).to_u32(), d.view_of())) }
+    if op == "miio_dec" { return some(relay.miio_decode(a.view_of(), b.view_of())) }
+    if op == "aes_enc" { return some(.Some(relay.cbc_encrypt(a.view_of(), b.view_of(), c.view_of()))) }
+    if op == "aes_dec" { return some(relay.cbc_decrypt(a.view_of(), b.view_of(), c.view_of())) }
+    if op == "rc4" { return some(relay.rc4(a.view_of(), b.view_of())) }
+    if op == "nonce" { return of_text(relay.signed_nonce(relay.text(a.view_of()), relay.text(b.view_of()))) }
+    if op == "body" { return of_text(relay.signed_body(relay.text(a.view_of()), relay.text(b.view_of()), relay.text(c.view_of()), relay.text(d.view_of()))) }
+    if op == "open" { return some(relay.open_answer(relay.text(a.view_of()), b.view_of())) }
+    if op == "mapkey" { return some(relay.map_key(relay.text(a.view_of()), relay.text(b.view_of()))) }
+    if op == "openmap" { return some(relay.open_map(a.view_of(), relay.text(b.view_of()), relay.text(c.view_of()))) }
+    if op == "buildmap" {
+        let none: Vec<relay.RoomName> = []
+        return of_text(relay.build_map(a.view_of(), none.view_of()))
+    }
+    if op == "http" { return request(a.view_of()) }
+    if op == "order" { return order(a.view_of()) ?? "ERR" }
+    if op == "response" {
+        let .Some(r) = relay.parse_response(a.view_of()) else { return "ERR" }
+        return "${r.status} ${r.cookies.len()} ${r.body.len()}"
+    }
+    "ERR unknown op"
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let input = std.bytes.Bytes.new()
+    try {
+        while std.sys.Stdio.read_in(mut input)? > 0 {}
+        for line in relay.text(input.view_of()).split("\n") {
+            if line.len() == 0 { continue }
+            let words = line.split(" ")
+            let answer = run(words.view_of())
+            std.sys.Stdio.write_out(relay.bytes_of("$answer\n").view_of())?
+        }
+        0
+    } catch {
+        std.sys.IoError { .. } => 1
+    }
+}

@@ -1,0 +1,167 @@
+/// What is worth telling a phone that is not looking: found by comparing one reading of the robot with the next.
+namespace relay
+
+priv const NEWS_KEPT: u64 = 30
+/// The same trouble coming and going is told once in this time.
+priv const REPEAT_S: u64 = 900
+/// How far from its hour a schedule is taken to be what started a cleaning, in minutes.
+priv const NEAR_MIN: i64 = 5
+/// A dust bag with this little left is worth buying the next one.
+priv const BAG_PERCENT: i64 = 5
+
+/// `kind`: error, water_empty, water_full, dust_bag, finished or scheduled. `value` is the fault, the plan or the area.
+pub struct News {
+    id: u64
+    kind: str
+    at: u64
+    value: i64 = 0
+    minutes: i64 = 0
+    /// The name of the plan.
+    name: str = ""
+}
+
+pub struct Watch {
+    news: Vec<News> = []
+    last: u64 = 0
+    /// What was wrong at the last reading; none before the first one, which only sets where things stand.
+    wrong: Option<Vec<(str, i64)>> = .None
+    /// Whether a cleaning is under way, and since when it looks over.
+    cleaning: bool = false
+    over_ms: Option<u64> = .None
+    /// The last order to stop or go to the base, and the last to start.
+    ended_ms: Option<u64> = .None
+    begun_ms: Option<u64> = .None
+    stopped: bool = false
+    area: i64 = 0
+    minutes: i64 = 0
+    /// How long the robot has to stay done: between two steps of a plan it can look finished.
+    settle_ms: u64 = 60000
+}
+
+/// At the base in the middle of a cleaning, which goes on by itself.
+priv fn between(p: Props) -> bool {
+    let status = p.int(2, 2) ?? 0
+    for s in [3i64, 7, 12, 13, 19, 20] {
+        if s == status { return true }
+    }
+    false
+}
+
+priv fn Watch.tell(mut w: Watch, kind: str, value: i64, minutes: i64, name: str, at: u64) {
+    for n in w.news {
+        if n.kind == kind && n.value == value && at < n.at + REPEAT_S { return }
+    }
+    // Seconds since 1970, so that a relay that starts again goes on with higher ones.
+    w.last = std.num.max(w.last + 1, at)
+    w.news.push(News { id: w.last, kind: kind.clone(), at: at, value: value, minutes: minutes, name: name.clone() })
+    if w.news.len() > NEWS_KEPT { let _ = w.news.remove(0) catch { std.NotFound { .. } => return } }
+}
+
+priv fn wrong_now(p: Props) -> Vec<(str, i64)> {
+    let out: Vec<(str, i64)> = []
+    let fault = fault_of(p)
+    if fault == 210031 || (p.int(2, 98) ?? 0) != 0 { out.push(("water_empty", 0)) }
+    if fault == 210032 || (p.int(2, 97) ?? 0) != 0 { out.push(("water_full", 0)) }
+    if p.int(19, 1) is .Some(left) {
+        if left <= BAG_PERCENT { out.push(("dust_bag", 0)) }
+    }
+    if fault != 0 && fault != 210031 && fault != 210032 {
+        out.push(("error", fault))
+    } else if fault == 0 && activity(p) == "error" {
+        out.push(("error", 0))
+    }
+    out
+}
+
+/// The schedule that is due at `minute` of `day` (1 is Monday), by the plan it runs.
+pub fn due(list: Vec<Schedule>, day: i64, minute: i64) -> Option<i64> {
+    let bits: [i64; 7] = [32, 16, 8, 4, 2, 1, 64]
+    for s in list {
+        if !s.on || day < 1 || day > 7 { continue }
+        let at = ((s.time >> 8) & 255) * 60 + (s.time & 255)
+        let days = s.week & 127
+        if days != 0 && (days & bits[(day - 1).to_u64()]) == 0 { continue }
+        if minute >= at - 1 && minute <= at + NEAR_MIN { return .Some(s.plan ?? 0) }
+    }
+    .None
+}
+
+/// An order went out: what follows is no surprise.
+pub fn Watch.ordered(mut w: Watch, action: str, now: u64) {
+    if action == "stop" || action == "dock" { w.ended_ms = .Some(now) }
+    if begins(action) { w.begun_ms = .Some(now) }
+}
+
+/// A reading came in. `day` and `minute` are the time at home.
+pub fn Watch.look(mut w: Watch, p: Props, now: u64, at: u64, day: i64, minute: i64) {
+    let found = wrong_now(p)
+    if w.wrong is .Some(before) {
+        for x in found {
+            if !before.contains(x) { w.tell(x.0, x.1, 0, "", at) }
+        }
+    }
+    let first = w.wrong.is_none()
+    w.wrong = .Some(found.clone())
+
+    let a = activity(p)
+    if a == "cleaning" {
+        if !w.cleaning {
+            w.cleaning = true
+            w.stopped = false
+            w.area = 0
+            w.minutes = 0
+            let asked = w.begun_ms is .Some(t) && now < t + 120000
+            if !first && !asked {
+                if due(schedules_of(p), day, minute) is .Some(plan) {
+                    let name = ""
+                    for q in robot_plans(p) {
+                        if q.id == plan { name = q.name.clone() }
+                    }
+                    w.tell("scheduled", plan, 0, name, at)
+                }
+            }
+        }
+        w.over_ms = .None
+        w.area = std.num.max(w.area, p.int(2, 6) ?? 0)
+        w.minutes = std.num.max(w.minutes, (p.int(2, 7) ?? 0) / 60)
+        return
+    }
+    if !w.cleaning { return }
+    if w.ended_ms is .Some(t) {
+        if now < t + 120000 { w.stopped = true }
+    }
+    if a == "paused" || a == "error" || a == "unknown" || between(p) {
+        w.over_ms = .None
+        return
+    }
+    let since = w.over_ms ?? now
+    w.over_ms = .Some(since)
+    if now < since + w.settle_ms { return }
+    w.cleaning = false
+    w.over_ms = .None
+    // One that somebody stopped, or that never got going, did not finish.
+    if !w.stopped && w.minutes > 0 { w.tell("finished", std.num.clamp((w.area + 50) / 100, 0, 100000), w.minutes, "", at) }
+}
+
+/// The body of /v1/news: what came after `after`, and whether there is reason to ask again soon.
+pub fn Watch.body(w: Watch, after: i64) -> str {
+    let out = std.bytes.Bytes.new()
+    put_num(mut out, "last", w.last.to_i64())
+    put_flag(mut out, "busy", w.cleaning)
+    put_key(mut out, "news")
+    out.push_byte('[')
+    for n in w.news {
+        if n.id.to_i64() <= after { continue }
+        put_sep(mut out)
+        out.push_byte('{')
+        put_num(mut out, "id", n.id.to_i64())
+        put_text(mut out, "kind", n.kind)
+        put_num(mut out, "at", n.at.to_i64())
+        put_num(mut out, "value", n.value)
+        put_num(mut out, "minutes", n.minutes)
+        put_text(mut out, "name", n.name)
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+    "{${finish(move out)}"
+}

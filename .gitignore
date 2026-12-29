@@ -1,0 +1,7 @@
+.cache/
+out/
+.blood/
+private
+*.jks
+*.apk
+__pycache__/

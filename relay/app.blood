@@ -1,0 +1,748 @@
+/// What the relay knows and decides: requests, orders, the map. The loop in server.blood does the I/O.
+namespace relay
+
+priv const VERIFY_MS: u64 = 5000
+priv const VERIFY_UNSURE_MS: u64 = 8000
+priv const STALE_MS: u64 = 330000
+priv const MAX_QUEUE: u64 = 4
+priv const MISSES: u64 = 3
+priv const MAX_FAILS: u64 = 10
+/// Steps changed in Xiaomi Home leave no trace in the list of plans.
+priv const DETAIL_AGE_MS: u64 = 600000
+priv const MAP_RETRY_MS: u64 = 30000
+priv const WAIT_LIMIT_MS: u64 = 60000
+
+pub const READING: u8 = 0
+pub const POLLING: u8 = 1
+pub const ORDERING: u8 = 2
+pub const MAPPING: u8 = 3
+pub const WRITING: u8 = 4
+
+/// The part of a connection that is not the socket.
+pub struct Talk {
+    mode: u8 = 0
+    input: std.bytes.Bytes = std.bytes.Bytes.new()
+    out: std.bytes.Bytes = std.bytes.Bytes.new()
+    deadline: u64 = 0
+    after: i64 = -1
+    order: str = ""
+    etag: str = ""
+}
+
+pub struct Active {
+    order: Order
+    steps: Vec<Step>
+    step: u64 = 0
+    /// Set while the cloud call of the current step is wanted or running.
+    job: Option<Job> = .None
+    running: bool = false
+    verifying: bool = false
+    unsure: str = ""
+    before: Option<bool> = .None
+    sent_ms: u64 = 0
+    until: u64 = 0
+}
+
+pub struct MapState {
+    body: str = ""
+    etag: str = ""
+    name: str = ""
+    wanted: str = ""
+    tag: str = ""
+    job: Option<Job> = .None
+    running: bool = false
+    plain: bool = false
+    failed_at: u64 = 0
+}
+
+/// The steps of a saved plan: the robot gives them one plan at a time.
+pub struct Detail {
+    id: i64
+    name: str
+    rooms: Vec<i64>
+    steps: Option<Vec<PlanStep>>
+    read_ms: u64
+}
+
+pub struct App {
+    dir: str
+    demo: bool
+    cloud: Option<Cloud>
+    journal: Journal
+    props: Props = Props {}
+    sim: Sim = Sim.new()
+    plans: Vec<Plan> = []
+    can: Vec<str> = []
+    version: i64 = 0
+    tail: str = ""
+    at: u64 = 0
+    online: bool = false
+    /// Read cycles in a row without an answer.
+    missed: u64 = 0
+    stale: bool = true
+    seen_ms: u64 = 0
+    queue: Vec<Active> = []
+    active: Option<Active> = .None
+    map: MapState = MapState {}
+    details: Vec<Detail> = []
+    detail_job: Option<Job> = .None
+    detail_running: bool = false
+    detail_of: i64 = 0
+    detail_failed: u64 = 0
+    watch: Watch = Watch {}
+    watch_ms: u64 = 0
+    brisk: bool = false
+    fails: Vec<u64> = []
+    /// Connections waiting on state, and the last time a phone asked for it.
+    waiting: u64 = 0
+    asked_ms: u64 = 0
+    /// Asks the robot poller to read as soon as it can.
+    read_now: bool = true
+}
+
+pub fn App.refresh(mut app: App) {
+    let can: Vec<str> = []
+    for name in app.can { can.push(name.clone()) }
+    let plans: Vec<Plan> = []
+    for p in app.plans {
+        let rooms: Vec<i64> = []
+        for r in p.rooms { rooms.push(r) }
+        plans.push(Plan { id: p.id, name: p.name.clone(), rooms: rooms, own: true })
+    }
+    for p in robot_plans(app.props) { 
+        let steps: Option<Vec<PlanStep>> = .None
+        for d in app.details {
+            if d.id == p.id && d.name == p.name && d.rooms == p.rooms { steps = d.steps.clone() }
+        }
+        plans.push(Plan { id: p.id, name: p.name.clone(), rooms: p.rooms.clone(), steps: steps })
+    }
+    let tail = state_tail(app.props, Context { online: app.online, stale: app.stale, plans: plans, can: can })
+    if tail != app.tail {
+        app.tail = tail
+        app.version += 1
+    }
+}
+
+/// Keeps the demo robot moving and flags old data.
+pub fn App.tick(mut app: App, now: u64) needs { std.sys.Clock } {
+    if app.demo {
+        app.online = true
+        app.stale = false
+        app.at = now_s()
+        app.seen_ms = now
+        if app.sim.tick(now) || app.tail.len() == 0 {
+            app.props = Props { m: app.sim.props.m.clone() }
+            app.refresh()
+            app.notice(now)
+        }
+        return
+    }
+    let stale = !app.online || now > app.seen_ms + STALE_MS
+    if stale != app.stale || app.tail.len() == 0 {
+        app.stale = stale
+        app.refresh()
+    }
+}
+
+/// A read cycle ended.
+pub fn App.read_done(mut app: App, online: bool, seen_ms: u64) needs { std.sys.Clock } {
+    app.missed = if online { 0 } else { app.missed + 1 }
+    // A busy robot leaves a cycle unanswered now and then: ask again before calling it offline.
+    if app.online && app.missed > 0 && app.missed < MISSES {
+        app.read_now = true
+        return
+    }
+    app.online = online
+    if online {
+        app.seen_ms = seen_ms
+        app.at = now_s()
+        app.stale = false
+        app.notice(std.num.max(seen_ms, app.watch_ms))
+    } else {
+        app.stale = true
+    }
+    app.refresh()
+}
+
+/// Compares what was just read with what was there before, by the clock of the house.
+priv fn App.notice(mut app: App, now: u64) needs { std.sys.Clock } {
+    app.watch_ms = now
+    let day: i64 = 0
+    let minute: i64 = 0
+    try {
+        let t = std.time.local(std.sys.Clock.wall())?
+        day = match std.time.weekday(t.date) { .Mon => 1, .Tue => 2, .Wed => 3, .Thu => 4, .Fri => 5, .Sat => 6, .Sun => 7 }
+        minute = t.time.hour.to_i64() * 60 + t.time.minute.to_i64()
+    } catch {
+        // Without the time of the house no cleaning is taken for a schedule.
+        std.sys.IoError { .. } => {}
+    }
+    app.watch.look(app.props, now, now_s(), day, minute)
+}
+
+/// How long between reads right now.
+pub fn App.read_every(app: App, now: u64) -> u64 {
+    if app.active is .Some(a) {
+        if a.verifying { return 700 }
+    }
+    let waiting = app.waiting > 0 || app.asked_ms > 0 && now < app.asked_ms + 3000
+    if app.brisk { return 200 }
+    let a = activity(app.props)
+    // With nobody looking it is still watched, for the notices: closely while it can get stuck.
+    if !waiting { return if a == "cleaning" || a == "paused" || a == "returning" || a == "station" { 15000 } else { 60000 } }
+    if a == "cleaning" || a == "returning" || a == "station" { 2000 } else { 10000 }
+}
+
+priv fn result_body(mut talk: Talk, result: str, reason: str) {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    put_text(mut out, "result", result)
+    if reason.len() > 0 { put_text(mut out, "reason", reason) }
+    out.push_byte('}')
+    respond(mut talk.out, 200, finish(move out), "")
+    talk.mode = WRITING
+}
+
+priv fn refuse(mut talk: Talk, status: u16, code: str) {
+    respond_error(mut talk.out, status, code)
+    talk.mode = WRITING
+}
+
+priv fn App.send_state(app: App, mut talk: Talk) {
+    let body = "{\"version\":${app.version},\"at\":${app.at},${app.tail}"
+    respond(mut talk.out, 200, body, "")
+    talk.mode = WRITING
+}
+
+priv fn App.pending(app: App, id: str) -> bool {
+    if app.active is .Some(a) {
+        if a.order.id == id { return true }
+    }
+    for q in app.queue {
+        if q.order.id == id { return true }
+    }
+    false
+}
+
+priv fn App.answer_order(app: App, mut talk: Talk) {
+    let .Some(i) = app.journal.find(talk.order) else {
+        refuse(mut talk, 500, "internal")
+        return
+    }
+    result_body(mut talk, app.journal.entries[i].result, app.journal.entries[i].reason)
+}
+
+priv fn App.send_map(app: App, mut talk: Talk) {
+    if app.map.body.len() == 0 {
+        refuse(mut talk, 503, "no_map")
+    } else {
+        if talk.etag == app.map.etag {
+            talk.out.push_str("HTTP/1.1 304 Not Modified\r\nConnection: close\r\nETag: ${app.map.etag}\r\n\r\n")
+        } else {
+            respond(mut talk.out, 200, app.map.body, app.map.etag)
+        }
+        talk.mode = WRITING
+    }
+}
+
+priv fn App.keep_map(mut app: App, move body: str) {
+    let hash = sha256_hex(body)
+    app.map.etag = "\"${hash[0..16]}\""
+    app.map.body = body
+}
+
+priv fn param(query: str, name: str, fallback: i64, mut ok: bool) -> i64 {
+    if query.len() == 0 { return fallback }
+    let value = fallback
+    for part in query.split("&") {
+        let kv = part.split("=")
+        if kv.len() != 2 {
+            ok = false
+            continue
+        }
+        if kv[0] != name { continue }
+        if kv[1].len() == 0 || kv[1].len() > 15 {
+            ok = false
+            continue
+        }
+        let n: i64 = 0
+        for c in bytes_of(kv[1]) {
+            if c < '0' || c > '9' { ok = false } else { n = n * 10 + (c - '0').to_i64() }
+        }
+        value = n
+    }
+    value
+}
+
+priv fn App.limited(mut app: App, now: u64) -> bool {
+    app.fails.retain { t => now < t + 60000 }
+    app.fails.len() >= MAX_FAILS
+}
+
+priv fn App.failed(mut app: App, now: u64) {
+    if app.fails.len() < MAX_FAILS { app.fails.push(now) }
+}
+
+priv fn name_ok(name: str) -> bool {
+    if name.len() == 0 || name.len() > 40 { return false }
+    for c in bytes_of(name) {
+        if c < ' ' || c == 127 { return false }
+    }
+    // C1 controls and those that turn the text would write over the terminal that lists the phones.
+    for c in name.chars() {
+        if (c >= 0x80 && c < 0xA0) || c == 0x200E || c == 0x200F || (c >= 0x2028 && c <= 0x202E) || (c >= 0x2066 && c <= 0x2069) { return false }
+    }
+    true
+}
+
+priv fn App.pair(mut app: App, request: Request, mut talk: Talk, now: u64) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+    let .Some(v) = parse_json(request.body.view_of()) else {
+        app.failed(now)
+        refuse(mut talk, 400, "bad_request")
+        return
+    }
+    let code = field_str(v, "code")
+    let name = field_str(v, "name")
+    if code.len() != 32 || !name_ok(name) || !v.is_object() || v.len() != 2 {
+        app.failed(now)
+        refuse(mut talk, 400, "bad_request")
+        return
+    }
+    let secret = pair_phone(app.dir, code, name)
+    if secret.len() == 0 {
+        // Only wrong codes are slowed: a stranger's tries must not keep the right one out.
+        if app.limited(now) {
+            refuse(mut talk, 429, "slow_down")
+            return
+        }
+        app.failed(now)
+        refuse(mut talk, 401, "bad_code")
+        return
+    }
+    std.sys.Stdio.eprintln("relay: a phone was paired")
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    put_text(mut out, "secret", secret)
+    out.push_byte('}')
+    respond(mut talk.out, 200, finish(move out), "")
+    talk.mode = WRITING
+}
+
+priv fn App.order(mut app: App, request: Request, mut talk: Talk, now: u64) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let .Some(order) = parse_order(request.body.view_of()) else {
+        refuse(mut talk, 400, "bad_order")
+        return
+    }
+    talk.order = order.id.clone()
+    talk.deadline = now + WAIT_LIMIT_MS
+    if app.journal.find(order.id) is .Some(i) {
+        if app.journal.entries[i].action != order.action {
+            result_body(mut talk, "refused", "id_reused")
+        } else if app.pending(order.id) {
+            talk.mode = ORDERING
+        } else {
+            app.answer_order(mut talk)
+        }
+        return
+    }
+    if !app.can.contains(order.action) {
+        result_body(mut talk, "refused", "not_enabled")
+        return
+    }
+    let needs_state = order.action == "clean_rooms" || order.action == "run_plan" || order.action == "stop_station" || order.action == "schedule_on" || order.action.ends_with("_save") || order.action.ends_with("_delete")
+    if needs_state && app.seen_ms == 0 {
+        app.read_now = true
+        result_body(mut talk, "refused", "robot_unknown")
+        return
+    }
+    // Already so: nothing to tell the robot.
+    if order.action == "schedule_on" && shows(order, app.props) == .Some(true) {
+        result_body(mut talk, "done", "")
+        return
+    }
+    let reason = hurdle(order, app.props)
+    // One that is on its way counts too: the state does not show it yet.
+    if begins(order.action) {
+        if app.active is .Some(a) {
+            if begins(a.order.action) { reason = "robot_busy" }
+        }
+        for q in app.queue {
+            if begins(q.order.action) { reason = "robot_busy" }
+        }
+    }
+    if reason.len() > 0 {
+        result_body(mut talk, "refused", reason)
+        return
+    }
+    let .Some(steps) = steps_of(order, app.props, app.plans.view_of(), now_s().to_i64()) else {
+        if order.action == "stop_station" { result_body(mut talk, "refused", "nothing_running") } else { refuse(mut talk, 400, "bad_order") }
+        return
+    }
+    if app.queue.len() >= MAX_QUEUE {
+        result_body(mut talk, "refused", "busy")
+        return
+    }
+    app.watch.ordered(order.action, now)
+    if !app.journal.begin(order.id, order.action) {
+        result_body(mut talk, "refused", "cannot_record")
+        return
+    }
+    app.queue.push(Active { order: move order, steps: steps })
+    talk.mode = ORDERING
+}
+
+/// Routes one complete request.
+pub fn App.handle(mut app: App, request: Request, mut talk: Talk, now: u64) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+    if request.path == "/v1/pair" {
+        if request.method != "POST" { refuse(mut talk, 405, "method") } else { app.pair(request, mut talk, now) }
+        return
+    }
+    // For a monitor: says only that the relay is alive.
+    if request.path == "/v1/health" && request.method == "GET" {
+        respond(mut talk.out, 200, "{\"ok\":true}", "")
+        talk.mode = WRITING
+        return
+    }
+    let secret: str = if request.auth.starts_with("Bearer ") { request.auth[7..request.auth.len()].clone() } else { "" }
+    if secret.len() != 64 || !known_phone(app.dir, secret) {
+        if app.limited(now) {
+            refuse(mut talk, 429, "slow_down")
+        } else {
+            app.failed(now)
+            refuse(mut talk, 401, "unauthorized")
+        }
+        return
+    }
+    if request.path == "/v1/state" {
+        if request.method != "GET" {
+            refuse(mut talk, 405, "method")
+            return
+        }
+        let ok = true
+        let after = param(request.query, "after", -1, mut ok)
+        let wait = param(request.query, "wait", 0, mut ok)
+        if !ok {
+            refuse(mut talk, 400, "bad_request")
+            return
+        }
+        app.asked_ms = now
+        if after != app.version || wait == 0 {
+            app.send_state(mut talk)
+        } else {
+            talk.mode = POLLING
+            talk.after = after
+            talk.deadline = now + std.num.min(wait, 25i64).to_u64() * 1000
+        }
+    } else if request.path == "/v1/map" {
+        if request.method != "GET" {
+            refuse(mut talk, 405, "method")
+            return
+        }
+        talk.etag = request.etag.clone()
+        talk.mode = MAPPING
+        talk.deadline = now + WAIT_LIMIT_MS
+        app.asked_ms = now
+    } else if request.path == "/v1/news" {
+        if request.method != "GET" {
+            refuse(mut talk, 405, "method")
+            return
+        }
+        let ok = true
+        let after = param(request.query, "after", 0, mut ok)
+        if !ok {
+            refuse(mut talk, 400, "bad_request")
+            return
+        }
+        // Does not count as somebody looking: it must not make the robot be read more often.
+        respond(mut talk.out, 200, app.watch.body(after), "")
+        talk.mode = WRITING
+    } else if request.path == "/v1/do" {
+        if request.method != "POST" { refuse(mut talk, 405, "method") } else { app.order(request, mut talk, now) }
+    } else {
+        refuse(mut talk, 404, "not_found")
+    }
+}
+
+/// Answers a waiting connection if what it waits for is there.
+pub fn App.resolve(mut app: App, mut talk: Talk, now: u64) needs { std.sys.Clock } {
+    if talk.mode == POLLING {
+        if app.version != talk.after || now >= talk.deadline { app.send_state(mut talk) }
+    } else if talk.mode == ORDERING {
+        if !app.pending(talk.order) {
+            app.answer_order(mut talk)
+        } else if now >= talk.deadline {
+            result_body(mut talk, "unsure", "still_running")
+        }
+    } else if talk.mode == MAPPING {
+        app.map_step(mut talk, now)
+    }
+}
+
+priv fn object_name(e: std.json.Value) -> str {
+    let name: str = field_str(e, "obj_name").split(",")[0].clone()
+    if name.len() > 200 { return "" }
+    for c in bytes_of(name) {
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '/' || c == '.' || c == '_' || c == '-') { return "" }
+    }
+    name
+}
+
+/// The live map (10.1), with the robot and its trail. Its name never changes: `index` says when it does.
+priv fn live_map(p: Props) -> (str, str) {
+    let .Some(v) = parse_json(bytes_of(p.text(10, 1)).view_of()) else { return ("", "") }
+    let name = object_name(v)
+    if name.len() == 0 { return ("", "") }
+    let index = field_int(v, "index") ?? 0
+    (name.clone(), "$name#$index")
+}
+
+/// The saved map (10.5), for when there is no live one.
+priv fn map_name(p: Props) -> str {
+    let .Some(v) = parse_json(bytes_of(p.text(10, 5)).view_of()) else { return "" }
+    let .Some(list) = v.get_view("map_array") else { return "" }
+    let found = ""
+    for i in 0..list.len() {
+        let .Some(e) = list.at_view(i) else { continue }
+        let name = object_name(e)
+        if name.len() > 0 && (found.len() == 0 || field_bool(e, "is_current")) { found = name }
+    }
+    found
+}
+
+priv fn url_job(path: str, name: str) -> Job {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    put_text(mut out, "obj_name", name)
+    out.push_byte('}')
+    api_job(path, finish(move out))
+}
+
+priv fn App.map_step(mut app: App, mut talk: Talk, now: u64) {
+    if app.demo {
+        let body = build_map(bytes_of(app.sim.map_source()).view_of(), rooms_of(app.props).view_of()) ?? ""
+        app.keep_map(move body)
+        app.send_map(mut talk)
+        return
+    }
+    if now >= talk.deadline {
+        app.send_map(mut talk)
+        return
+    }
+    if app.map.job.is_some() { return }
+    // Wait for the first read before saying there is no map.
+    let (name, tag) = live_map(app.props)
+    if name.len() == 0 {
+        name = map_name(app.props)
+        tag = name.clone()
+    }
+    if name.len() == 0 && app.seen_ms == 0 && app.online == false && app.at == 0 && now + 50000 < talk.deadline { return }
+    let fresh = name.len() == 0 || tag == app.map.name
+    let failed = app.map.failed_at > 0 && now < app.map.failed_at + MAP_RETRY_MS
+    if fresh || failed {
+        app.send_map(mut talk)
+        return
+    }
+    app.map.wanted = name.clone()
+    app.map.tag = tag.clone()
+    app.map.plain = false
+    app.map.job = .Some(url_job("/v2/home/get_interim_file_url_pro", name))
+}
+
+/// The first address did not work: try the other one, or give up for a while.
+priv fn App.map_failed(mut app: App, now: u64) needs { std.sys.Stdio } {
+    if !app.map.plain {
+        app.map.plain = true
+        app.map.job = .Some(url_job("/v2/home/get_interim_file_url", app.map.wanted))
+    } else {
+        app.map.job = .None
+        app.map.failed_at = now
+        std.sys.Stdio.eprintln("relay: the map could not be fetched")
+    }
+}
+
+pub fn App.map_outcome(mut app: App, outcome: Outcome, now: u64) needs { std.sys.Stdio } {
+    match outcome {
+        .Answer { result } => {
+            let url = field_str(result, "url")
+            let allowed = if app.cloud is .Some(c) { c.allowed(url) } else { false }
+            if allowed { app.map.job = .Some(file_job(url)) } else { app.map_failed(now) }
+        }
+        .File { data } => {
+            let built = ""
+            if app.cloud is .Some(c) {
+                if open_map(data.view_of(), c.model, c.did) is .Some(plain) {
+                    built = build_map(plain.view_of(), rooms_of(app.props).view_of()) ?? ""
+                }
+            }
+            if built.len() > 0 {
+                app.map.job = .None
+                app.map.failed_at = 0
+                app.map.name = app.map.tag.clone()
+                app.keep_map(move built)
+            } else {
+                app.map_failed(now)
+            }
+        }
+        .Refused { .. } => app.map_failed(now),
+        .Unsure { .. } => app.map_failed(now),
+    }
+}
+
+priv fn code_of(result: std.json.Value, write: bool) -> Option<i64> {
+    if !write { return field_int(result, "code") }
+    let .Some(first) = result.at_view(0) else { return .None }
+    field_int(first, "code")
+}
+
+/// Asks for the steps of one plan when somebody is looking and they are missing or old.
+priv fn App.detail_step(mut app: App, now: u64) {
+    if app.demo {
+        app.details.clear()
+        for p in robot_plans(app.props) {
+            for c in app.sim.cfgs {
+                if c.0 == p.id { app.details.push(Detail { id: p.id, name: p.name.clone(), rooms: p.rooms.clone(), steps: plan_steps_of(c.1), read_ms: now }) }
+            }
+        }
+        app.refresh()
+        return
+    }
+    if app.detail_job.is_some() || app.active.is_some() || app.asked_ms == 0 || now > app.asked_ms + 30000 { return }
+    if app.detail_failed > 0 && now < app.detail_failed + MAP_RETRY_MS { return }
+    let list = robot_plans(app.props)
+    app.details.retain { d => (list.filter { p => p.id == d.id }).len() == 1 }
+    let did: str = if app.cloud is .Some(c) { c.did.clone() } else { return }
+    for p in list {
+        if (app.details.filter { d => d.id == p.id && d.name == p.name && d.rooms == p.rooms && now < d.read_ms + DETAIL_AGE_MS }).len() > 0 { continue }
+        let step = Step { write: false, siid: 20, iid: 2, input: 2, value: Val.Int { v: p.id } }
+        app.detail_of = p.id
+        app.detail_job = .Some(api_job(step_path(step), step_payload(step, did)))
+        return
+    }
+}
+
+pub fn App.detail_outcome(mut app: App, outcome: Outcome, now: u64) {
+    app.detail_job = .None
+    let text = ""
+    if outcome is .Answer { result } {
+        if field_int(result, "code") == .Some(0) {
+            if result.get_view("out") is .Some(list) {
+                if list.at_view(0) is .Some(x) { text = (x.as_str() ?? "").clone() }
+            }
+        }
+    }
+    if text.len() == 0 {
+        app.detail_failed = now
+        return
+    }
+    app.detail_failed = 0
+    for p in robot_plans(app.props) {
+        if p.id != app.detail_of { continue }
+        app.details.retain { d => d.id != p.id }
+        app.details.push(Detail { id: p.id, name: p.name.clone(), rooms: p.rooms.clone(), steps: plan_steps_of(text), read_ms: now })
+    }
+    app.refresh()
+}
+
+priv fn App.settle(mut app: App, result: str, reason: str) needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let .Some(a) = std.mem.take(mut app.active) else { return }
+    app.journal.settle(a.order.id, result, reason)
+    if a.order.action == "plan_save" { app.details.retain { d => d.id != a.order.target } }
+    std.sys.Stdio.eprintln("relay: ${a.order.action}: $result $reason")
+    app.read_now = true
+}
+
+priv fn start_verify(mut a: Active, now: u64) {
+    a.verifying = true
+    a.job = .None
+    a.until = now + (if a.unsure.len() > 0 { VERIFY_UNSURE_MS } else { VERIFY_MS })
+}
+
+priv fn App.step_done(mut app: App, now: u64) needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let .Some(a) = std.mem.take(mut app.active) else { return }
+    a.step += 1
+    a.job = .None
+    if a.step >= a.steps.len() { start_verify(mut a, now) }
+    app.active = .Some(move a)
+    app.read_now = true
+}
+
+priv fn App.doubt(mut app: App, reason: str, now: u64) {
+    let .Some(a) = std.mem.take(mut app.active) else { return }
+    a.unsure = reason.clone()
+    start_verify(mut a, now)
+    app.active = .Some(move a)
+    app.read_now = true
+}
+
+pub fn App.order_outcome(mut app: App, outcome: Outcome, now: u64) needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let write = false
+    if app.active is .Some(a) { write = a.steps[a.step].write } else { return }
+    match outcome {
+        .Answer { result } => {
+            if code_of(result, write) is .Some(code) {
+                // GUESS: 1 is "accepted", -704083036 and -9999 are the robot not answering in time.
+                if code == 0 || code == 1 {
+                    app.step_done(now)
+                } else if code == -704083036 || code == -9999 {
+                    app.doubt("robot_timeout", now)
+                } else {
+                    app.settle("refused", "robot_code_$code")
+                }
+            } else {
+                app.doubt("unreadable_answer", now)
+            }
+        }
+        .File { .. } => app.doubt("unreadable_answer", now),
+        .Refused { reason } => app.settle("refused", reason),
+        .Unsure { reason } => app.doubt(reason, now),
+    }
+}
+
+/// Moves the queue: starts the next order, applies demo steps, and checks what happened.
+pub fn App.orders(mut app: App, now: u64) needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Clock } {
+    app.detail_step(now)
+    if app.active.is_none() {
+        if app.queue.len() == 0 { return }
+        let a = app.queue.remove(0) catch { std.NotFound { .. } => return }
+        // Data older than half a minute says nothing about the moment before.
+        a.before = if now < app.seen_ms + 30000 { shows(a.order, app.props) } else { .None }
+        a.sent_ms = now
+        app.active = .Some(move a)
+    }
+    let .Some(a) = std.mem.take(mut app.active) else { return }
+    if !a.verifying {
+        if a.job.is_none() {
+            if app.demo {
+                app.sim.apply(a.steps[a.step])
+                app.props = Props { m: app.sim.props.m.clone() }
+                app.refresh()
+                app.active = .Some(move a)
+                app.step_done(now)
+                return
+            }
+            let did: str = if app.cloud is .Some(c) { c.did.clone() } else { "" }
+            a.job = .Some(api_job(step_path(a.steps[a.step]), step_payload(a.steps[a.step], did)))
+        }
+        app.active = .Some(move a)
+        return
+    }
+    let read = app.demo || app.online && app.seen_ms >= a.sent_ms
+    let seen = shows(a.order, app.props)
+    let clean = a.unsure.len() == 0
+    let unsure = a.unsure.clone()
+    let before = a.before
+    let until = a.until
+    app.active = .Some(move a)
+    if seen is .Some(holds) {
+        if read && holds && clean {
+            app.settle("done", "")
+        } else if read && holds && before == .Some(false) {
+            app.settle("done", "")
+        } else if now >= until {
+            if clean { app.settle("accepted", "") } else { app.settle("unsure", unsure) }
+        }
+    } else {
+        // Nothing to look at: trust a plain answer.
+        if clean { app.settle("done", "") } else { app.settle("unsure", unsure) }
+    }
+}

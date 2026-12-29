@@ -1,0 +1,293 @@
+/// Files: secrets (0600, replaced atomically), phones, pairing codes, the order journal.
+namespace relay
+
+priv const MAX_FILE: u64 = 4194304
+
+pub fn read_file(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    try {
+        let data = std.sys.Fs.read_regular_bounded(path, MAX_FILE)?
+        .Some(std.bytes.Bytes.into_vec(move data))
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+pub fn read_json(path: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let .Some(data) = read_file(path) else { return .None }
+    parse_json(data.view_of())
+}
+
+pub fn private_dir(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        if !std.sys.Fs.exists(path)? { std.sys.Fs.create_dir_mode(path, 0o700)? }
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn write_tmp(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, data)?
+    std.sys.Fs.sync(fd, .Stable)?
+}
+
+/// Durable: the new bytes and the rename are on disk when this answers true.
+pub fn write_secret(dir: str, name: str, data: str) -> bool needs { std.sys.Fs, std.sys.Random } {
+    let path = "$dir/$name"
+    let tag = hex(random(6).view_of())
+    let tmp = "$path.tmp$tag"
+    try {
+        write_tmp(tmp, bytes_of(data).view_of())?
+        std.sys.Fs.rename(tmp, path)?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+        true
+    } catch {
+        std.sys.IoError { .. } => {
+            try { std.sys.Fs.remove(tmp)? } catch { std.sys.IoError { .. } => {} }
+            false
+        }
+    }
+}
+
+pub struct Phone {
+    name: str
+    hash: str
+}
+
+pub fn load_phones(dir: str) -> Vec<Phone> needs { std.sys.Fs } {
+    let out: Vec<Phone> = []
+    let .Some(v) = read_json("$dir/phones.json") else { return out }
+    for i in 0..v.len() {
+        let .Some(e) = v.at_view(i) else { continue }
+        out.push(Phone { name: field_str(e, "name"), hash: field_str(e, "hash") })
+    }
+    out
+}
+
+priv fn save_phones(dir: str, phones: [Phone]) -> bool needs { std.sys.Fs, std.sys.Random } {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    for p in phones {
+        put_sep(mut out)
+        out.push_byte('{')
+        put_text(mut out, "name", p.name)
+        put_text(mut out, "hash", p.hash)
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    write_secret(dir, "phones.json", finish(move out))
+}
+
+/// Compares against every phone, in constant time each.
+pub fn known_phone(dir: str, secret: str) -> bool needs { std.sys.Fs } {
+    let hash = bytes_of(sha256_hex(secret))
+    let found = false
+    for p in load_phones(dir) {
+        if std.crypto.ct_eq(bytes_of(p.hash).view_of(), hash.view_of()) { found = true }
+    }
+    found
+}
+
+pub struct Code {
+    hash: str
+    expires: u64
+}
+
+priv fn load_codes(dir: str) -> Vec<Code> needs { std.sys.Fs, std.sys.Clock } {
+    let out: Vec<Code> = []
+    let .Some(v) = read_json("$dir/pairing.json") else { return out }
+    let now = now_s()
+    for i in 0..v.len() {
+        let .Some(e) = v.at_view(i) else { continue }
+        let expires = (field_int(e, "expires") ?? 0).to_u64()
+        if expires > now { out.push(Code { hash: field_str(e, "hash"), expires: expires }) }
+    }
+    out
+}
+
+priv fn save_codes(dir: str, codes: [Code]) -> bool needs { std.sys.Fs, std.sys.Random } {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    for c in codes {
+        put_sep(mut out)
+        out.push_byte('{')
+        put_text(mut out, "hash", c.hash)
+        put_num(mut out, "expires", c.expires.to_i64())
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    write_secret(dir, "pairing.json", finish(move out))
+}
+
+priv fn lock_dir(dir: str) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.lock_path("$dir/lock")?) } catch { std.sys.IoError { .. } => .None }
+}
+
+priv fn unlock(move lock: Option<std.sys.Fs.Lock>) needs { std.sys.Fs } {
+    if move lock is .Some(l) { std.sys.Fs.Lock.release(move l) }
+}
+
+/// A fresh one-time code (hex), good for `seconds`; empty on failure.
+pub fn new_code(dir: str, seconds: u64) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let raw = random(16)
+    if raw.len() != 16 { return "" }
+    let code = hex(raw.view_of())
+    let lock = lock_dir(dir)
+    let codes = load_codes(dir)
+    codes.push(Code { hash: sha256_hex(code), expires: now_s() + seconds })
+    let saved = save_codes(dir, codes.view_of())
+    unlock(move lock)
+    if saved { code } else { "" }
+}
+
+/// Spends the code and registers the phone; the secret, or empty when the code is no good.
+pub fn pair_phone(dir: str, code: str, name: str) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let raw = random(32)
+    if raw.len() != 32 { return "" }
+    let secret = hex(raw.view_of())
+    let lock = lock_dir(dir)
+    let codes = load_codes(dir)
+    let hash = bytes_of(sha256_hex(code))
+    let left: Vec<Code> = []
+    let found = false
+    for c in codes {
+        if std.crypto.ct_eq(bytes_of(c.hash).view_of(), hash.view_of()) { found = true } else { left.push(Code { hash: c.hash.clone(), expires: c.expires }) }
+    }
+    let done = false
+    if found && save_codes(dir, left.view_of()) {
+        let phones: Vec<Phone> = []
+        for p in load_phones(dir) {
+            if p.name != name { phones.push(Phone { name: p.name.clone(), hash: p.hash.clone() }) }
+        }
+        phones.push(Phone { name: name.clone(), hash: sha256_hex(secret) })
+        done = save_phones(dir, phones.view_of())
+    }
+    unlock(move lock)
+    if done { secret } else { "" }
+}
+
+pub fn forget_phone(dir: str, name: str) -> bool needs { std.sys.Fs, std.sys.Random } {
+    let lock = lock_dir(dir)
+    let all = load_phones(dir)
+    let left: Vec<Phone> = []
+    for p in all {
+        if p.name != name { left.push(Phone { name: p.name.clone(), hash: p.hash.clone() }) }
+    }
+    let found = left.len() != all.len()
+    let saved = found && save_phones(dir, left.view_of())
+    unlock(move lock)
+    saved
+}
+
+pub struct Entry {
+    id: str
+    action: str
+    result: str
+    reason: str
+}
+
+pub struct Journal {
+    dir: str
+    entries: Vec<Entry>
+}
+
+priv const KEEP: u64 = 1000
+
+pub fn Journal.load(dir: str) -> Option<Journal> needs { std.sys.Fs } {
+    let journal = Journal { dir: dir.clone(), entries: [] }
+    try {
+        if !std.sys.Fs.exists("$dir/orders.json")? { return .Some(journal) }
+    } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    // A journal that cannot be read would let an order run twice.
+    let .Some(v) = read_json("$dir/orders.json") else { return .None }
+    if !v.is_array() { return .None }
+    for i in 0..v.len() {
+        let .Some(e) = v.at_view(i) else { return .None }
+        if field_str(e, "id").len() == 0 { return .None }
+        journal.entries.push(Entry { id: field_str(e, "id"), action: field_str(e, "action"), result: field_str(e, "result"), reason: field_str(e, "reason") })
+    }
+    .Some(journal)
+}
+
+pub fn Journal.find(j: Journal, id: str) -> Option<u64> {
+    for i in 0..j.entries.len() {
+        if j.entries[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Journal.save(j: Journal) -> bool needs { std.sys.Fs, std.sys.Random } {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    let first = if j.entries.len() > KEEP { j.entries.len() - KEEP } else { 0u64 }
+    for i in first..j.entries.len() {
+        put_sep(mut out)
+        out.push_byte('{')
+        put_text(mut out, "id", j.entries[i].id)
+        put_text(mut out, "action", j.entries[i].action)
+        put_text(mut out, "result", j.entries[i].result)
+        put_text(mut out, "reason", j.entries[i].reason)
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    write_secret(j.dir, "orders.json", finish(move out))
+}
+
+/// Remembers the order before anything is sent. Until it is settled it reads as unsure.
+pub fn Journal.begin(mut j: Journal, id: str, action: str) -> bool needs { std.sys.Fs, std.sys.Random } {
+    j.entries.push(Entry { id: id.clone(), action: action.clone(), result: "unsure", reason: "interrupted" })
+    if j.save() { return true }
+    j.entries.truncate(j.entries.len() - 1)
+    false
+}
+
+pub fn Journal.settle(mut j: Journal, id: str, result: str, reason: str) needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let .Some(i) = j.find(id) else { return }
+    j.entries[i].result = result.clone()
+    j.entries[i].reason = reason.clone()
+    if !j.save() { std.sys.Stdio.eprintln("relay: could not save the order journal") }
+}
+
+/// Actions proven enough to offer: `locate` plus what enabled.json lists.
+pub fn enabled_actions(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = ["locate"]
+    let .Some(v) = read_json("$dir/enabled.json") else { return out }
+    let list: std.json.Value = if v.get_view("actions") is .Some(a) { a.to_owned() } else { v.clone() }
+    for i in 0..list.len() {
+        let .Some(e) = list.at_view(i) else { continue }
+        let name = e.as_str() ?? ""
+        if is_action(name) && !out.contains(name) { out.push(name) }
+    }
+    out
+}
+
+priv fn int_list(v: std.json.Value, key: str) -> Vec<i64> {
+    let out: Vec<i64> = []
+    let .Some(list) = v.get_view(key) else { return out }
+    for i in 0..list.len() {
+        let .Some(e) = list.at_view(i) else { continue }
+        if as_int(e) is .Some(n) { out.push(n) }
+    }
+    out
+}
+
+priv fn bounded(v: std.json.Value, key: str, min: i64, max: i64) -> Option<i64> {
+    let .Some(n) = field_int(v, key) else { return .None }
+    if n >= min && n <= max { .Some(n) } else { .None }
+}
+
+/// The relay's own room sets, from plans.json.
+pub fn load_plans(dir: str) -> Vec<Plan> needs { std.sys.Fs } {
+    let out: Vec<Plan> = []
+    let .Some(v) = read_json("$dir/plans.json") else { return out }
+    for i in 0..v.len() {
+        let .Some(e) = v.at_view(i) else { continue }
+        let .Some(id) = bounded(e, "id", 0, 1000000) else { continue }
+        out.push(Plan { id: id, name: field_str(e, "name"), rooms: int_list(e, "rooms"), times: bounded(e, "times", 1, 3), suction: bounded(e, "suction", 1, 4), water: bounded(e, "water", 0, 3), mode: bounded(e, "mode", 1, 4) })
+    }
+    out
+}

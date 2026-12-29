@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="bg">#09090B</color>
+    <color name="surface">#111113</color>
+    <color name="surface_high">#1C1C1F</color>
+    <color name="card">#141417</color>
+    <color name="hairline">#2A2A2F</color>
+    <color name="card_line">#00000000</color>
+    <color name="stroke">#00000000</color>
+    <color name="text">#FAFAFA</color>
+    <color name="text_dim">#A1A1AA</color>
+    <color name="dim">#85858F</color>
+    <color name="accent">#F2505C</color>
+    <color name="action">#C8202C</color>
+    <color name="on_accent">#FFFFFF</color>
+    <color name="tint">#2B1215</color>
+    <color name="ok">#34D399</color>
+    <color name="danger">#FB923C</color>
+    <color name="ripple">#28FFFFFF</color>
+    <bool name="light_bars">false</bool>
+</resources>

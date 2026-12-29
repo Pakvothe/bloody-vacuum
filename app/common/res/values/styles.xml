@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Bloody" parent="android:Theme.DeviceDefault.DayNight">
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:windowActionBar">false</item>
+        <item name="android:windowBackground">@color/bg</item>
+        <item name="android:colorBackground">@color/bg</item>
+        <item name="android:colorAccent">@color/accent</item>
+        <item name="android:colorPrimary">@color/accent</item>
+        <item name="android:textColorPrimary">@color/text</item>
+        <item name="android:textColorSecondary">@color/text_dim</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowLightStatusBar">@bool/light_bars</item>
+        <item name="android:windowLightNavigationBar">@bool/light_bars</item>
+        <item name="android:enforceNavigationBarContrast">false</item>
+        <item name="android:fontFamily">@font/b_inter</item>
+        <item name="android:colorControlHighlight">@color/ripple</item>
+        <item name="android:alertDialogTheme">@style/Bloody.Dialog</item>
+        <item name="android:datePickerDialogTheme">@style/Bloody.Dialog</item>
+        <item name="android:timePickerDialogTheme">@style/Bloody.Dialog</item>
+        <item name="android:popupMenuStyle">@style/Bloody.Menu</item>
+    </style>
+
+    <style name="Bloody.DialogBase" parent="android:Theme.DeviceDefault.Light.Dialog.Alert" />
+
+    <!-- For the few system dialogs that are left: date and time. -->
+    <style name="Bloody.Dialog" parent="Bloody.DialogBase">
+        <item name="android:windowBackground">@drawable/b_dialog</item>
+        <item name="android:colorBackground">@color/surface</item>
+        <item name="android:colorAccent">@color/accent</item>
+        <item name="android:colorPrimary">@color/accent</item>
+        <item name="android:textColorPrimary">@color/text</item>
+        <item name="android:textColorSecondary">@color/text_dim</item>
+        <item name="android:fontFamily">@font/b_inter</item>
+    </style>
+
+    <style name="Bloody.Menu" parent="android:Widget.DeviceDefault.PopupMenu">
+        <item name="android:popupBackground">@drawable/b_menu</item>
+        <item name="android:popupElevation">0dp</item>
+    </style>
+
+    <style name="Bloody.Sheet" parent="Bloody">
+        <item name="android:windowIsFloating">false</item>
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:backgroundDimEnabled">true</item>
+        <item name="android:backgroundDimAmount">0.6</item>
+        <item name="android:windowAnimationStyle">@style/Bloody.SheetMotion</item>
+    </style>
+
+    <style name="Bloody.SheetMotion">
+        <item name="android:windowEnterAnimation">@anim/b_sheet_in</item>
+        <item name="android:windowExitAnimation">@anim/b_sheet_out</item>
+    </style>
+</resources>

@@ -1,0 +1,115 @@
+/// Request signing and RC4 of Xiaomi's cloud API (see tools/probe.py).
+namespace relay
+
+/// RC4 with the first 1024 bytes of key stream dropped.
+pub fn rc4(key: [u8], data: [u8]) -> Option<Vec<u8>> {
+    if key.len() == 0 { return .None }
+    let s: [u8; 256] = [0; 256]
+    for i in 0..256u64 { s[i] = i.to_u8() }
+    let j: u64 = 0
+    for i in 0..256u64 {
+        j = (j + s[i].to_u64() + key[i % key.len()].to_u64()) & 255
+        let t = s[i]
+        s[i] = s[j]
+        s[j] = t
+    }
+    let i: u64 = 0
+    j = 0
+    let out: Vec<u8> = Vec.with_capacity<u8>(data.len())
+    for n in 0..1024 + data.len() {
+        i = (i + 1) & 255
+        j = (j + s[i].to_u64()) & 255
+        let t = s[i]
+        s[i] = s[j]
+        s[j] = t
+        if n >= 1024 {
+            let k = (s[i].to_u64() + s[j].to_u64()) & 255
+            out.push(data[n - 1024] ^ s[k])
+        }
+    }
+    .Some(out)
+}
+
+pub fn signed_nonce(ssecurity: str, nonce: str) -> Option<str> {
+    let .Some(a) = unb64(bytes_of(ssecurity).view_of()) else { return .None }
+    let .Some(b) = unb64(bytes_of(nonce).view_of()) else { return .None }
+    let joined: Vec<u8> = []
+    for c in a { joined.push(c) }
+    for c in b { joined.push(c) }
+    let d = std.crypto.sha256(joined.view_of())
+    .Some(b64(d))
+}
+
+pub struct Pair {
+    name: str
+    value: str
+}
+
+pub fn signature(path: str, key: str, fields: [Pair]) -> str {
+    let s = "POST&"
+    s.push(path)
+    for f in fields {
+        s.push("&${f.name}=${f.value}")
+    }
+    s.push("&")
+    s.push(key)
+    let d = std.crypto.sha1(bytes_of(s).view_of())
+    b64(d)
+}
+
+priv fn hex_up(n: u8) -> u8 {
+    if n < 10 { '0' + n } else { 'A' + n - 10 }
+}
+
+/// As Python's `urllib.parse.quote_plus`.
+pub fn url_encode(data: [u8], mut out: std.bytes.Bytes) {
+    for c in data {
+        if c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_' || c == '.' || c == '-' || c == '~' {
+            out.push_byte(c)
+        } else if c == ' ' {
+            out.push_byte('+')
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex_up(c >> 4))
+            out.push_byte(hex_up(c & 15))
+        }
+    }
+}
+
+/// The form body of one API call. `payload` is the JSON of the `data` field.
+pub fn signed_body(path: str, payload: str, ssecurity: str, nonce: str) -> Option<str> {
+    let .Some(key) = signed_nonce(ssecurity, nonce) else { return .None }
+    let .Some(raw_key) = unb64(bytes_of(key).view_of()) else { return .None }
+    let fields: Vec<Pair> = [Pair { name: "data", value: payload.clone() }]
+    fields.push(Pair { name: "rc4_hash__", value: signature(path, key, fields.view_of()) })
+    for i in 0..fields.len() {
+        let .Some(sealed) = rc4(raw_key.view_of(), bytes_of(fields[i].value).view_of()) else { return .None }
+        fields[i].value = b64(sealed.view_of())
+    }
+    let sign = signature(path, key, fields.view_of())
+    fields.push(Pair { name: "signature", value: sign })
+    fields.push(Pair { name: "ssecurity", value: ssecurity.clone() })
+    fields.push(Pair { name: "_nonce", value: nonce.clone() })
+    let out = std.bytes.Bytes.new()
+    for i in 0..fields.len() {
+        if i > 0 { out.push_byte('&') }
+        url_encode(bytes_of(fields[i].name).view_of(), mut out)
+        out.push_byte('=')
+        url_encode(bytes_of(fields[i].value).view_of(), mut out)
+    }
+    .Some(finish(move out))
+}
+
+/// The answer as sent: plain JSON, or base64 of RC4 under the call's key.
+pub fn open_answer(key: str, data: [u8]) -> Option<Vec<u8>> {
+    let i: u64 = 0
+    while i < data.len() && (data[i] == ' ' || data[i] == '\n' || data[i] == '\r' || data[i] == '\t') { i += 1 }
+    if i < data.len() && data[i] == '{' {
+        let out: Vec<u8> = []
+        for c in data { out.push(c) }
+        return .Some(out)
+    }
+    let .Some(raw_key) = unb64(bytes_of(key).view_of()) else { return .None }
+    let .Some(sealed) = unb64(data) else { return .None }
+    rc4(raw_key.view_of(), sealed.view_of())
+}

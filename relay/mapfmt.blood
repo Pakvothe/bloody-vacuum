@@ -1,0 +1,226 @@
+/// The cloud map: decoding the envelope (see tools/probe.py) and building /v1/map.
+namespace relay
+
+priv const MAX_PLAIN: u64 = 31457280
+priv const MAX_SIDE: i64 = 4096
+priv const MAX_PATH: u64 = 4000
+priv const WALL: u8 = 255
+priv const FLOOR: u8 = 254
+
+pub fn map_iv() -> Vec<u8> { bytes_of("ABCDEF1234123412") }
+
+/// `md5(AES(model[-16:] ‖ did))`; `.None` when the model is too short to be a key.
+pub fn map_key(model: str, did: str) -> Option<Vec<u8>> {
+    let m = bytes_of(model)
+    if m.len() < 16 { return .None }
+    let short: Vec<u8> = []
+    for i in m.len() - 16..m.len() { short.push(m[i]) }
+    let plain: Vec<u8> = []
+    for c in short { plain.push(c) }
+    for c in bytes_of(did) { plain.push(c) }
+    let d = std.crypto.md5(cbc_encrypt(short.view_of(), map_iv().view_of(), plain.view_of()).view_of())
+    let out: Vec<u8> = []
+    for i in 0..16u64 { out.push(d[i]) }
+    .Some(out)
+}
+
+pub fn inflate(data: [u8], max_out: u64) -> Option<Vec<u8>> {
+    try {
+        .Some(std.compress.deflate.inflate_zlib(data, .{ max_out: max_out })?)
+    } catch {
+        _ => .None
+    }
+}
+
+/// The JSON text inside the `{"version":2,"data":..}` envelope.
+pub fn open_map(blob: [u8], model: str, did: str) -> Option<Vec<u8>> {
+    let .Some(envelope) = parse_json(blob) else { return .None }
+    if (field_int(envelope, "version") ?? 0) != 2 { return .None }
+    let .Some(sealed) = unb64(bytes_of(field_str(envelope, "data")).view_of()) else { return .None }
+    let .Some(key) = map_key(model, did) else { return .None }
+    let .Some(plain) = cbc_decrypt(key.view_of(), map_iv().view_of(), sealed.view_of()) else { return .None }
+    inflate(plain.view_of(), MAX_PLAIN)
+}
+
+pub struct RoomName {
+    id: i64
+    name: str
+}
+
+priv struct Area {
+    grid: i64
+    id: i64
+    color: i64
+    cells: u64 = 0
+    sum_x: u64 = 0
+    sum_y: u64 = 0
+}
+
+priv fn number(v: std.json.Value, key: str) -> Option<i64> {
+    let .Some(x) = v.get_view(key) else { return .None }
+    let .Some(f) = x.as_f64() else { return .None }
+    if f >= -100000000.0 && f <= 100000000.0 { .Some(f.to_i64()) } else { .None }
+}
+
+priv fn put_point(mut out: std.bytes.Bytes, key: str, v: std.json.Value) {
+    let x = number(v, "x")
+    let y = number(v, "y")
+    if x.is_none() || y.is_none() {
+        put_null(mut out, key)
+        return
+    }
+    put_key(mut out, key)
+    out.push_byte('{')
+    put_num(mut out, "x", x ?? 0)
+    put_num(mut out, "y", y ?? 0)
+    out.push_byte('}')
+}
+
+priv fn put_path(mut out: std.bytes.Bytes, points: [std.json.Value]) {
+    let step = points.len() / MAX_PATH + 1
+    put_key(mut out, "path")
+    out.push_byte('[')
+    for i in 0..points.len() {
+        if i % step != 0 && i + 1 != points.len() { continue }
+        let x = number(points[i], "x")
+        let y = number(points[i], "y")
+        if x.is_none() || y.is_none() { continue }
+        // A 0,0 point only separates runs.
+        if (x ?? 0) == 0 && (y ?? 0) == 0 { continue }
+        put_sep(mut out)
+        out.push_byte('[')
+        out.push_i64(x ?? 0)
+        out.push_byte(',')
+        out.push_i64(y ?? 0)
+        out.push_byte(']')
+    }
+    out.push_byte(']')
+}
+
+priv fn put_paths(mut out: std.bytes.Bytes, source: std.json.Value) {
+    let .Some(paths) = source.get_view("paths") else {
+        put_null(mut out, "path")
+        return
+    }
+    let value: std.json.Value = if paths.is_object() {
+        if paths.get_view("points") is .Some(p) { p.to_owned() } else { std.json.Value.Null }
+    } else {
+        paths.to_owned()
+    }
+    if value.as_str() is .Some(s) {
+        value = parse_json(bytes_of(s).view_of()) ?? std.json.Value.Null
+    }
+    if value is .List { items } {
+        put_path(mut out, items.view_of())
+    } else {
+        put_null(mut out, "path")
+    }
+}
+
+priv fn name_of(source: std.json.Value, a: Area, known: [RoomName]) -> str {
+    if source.get_view("room_attrs") is .Some(list) {
+        for i in 0..std.num.min(list.len(), 256) {
+            let .Some(r) = list.at_view(i) else { continue }
+            let rid = field_int(r, "room_id") ?? field_int(r, "id") ?? field_int(r, "grid_id") ?? -1
+            if rid != a.id && rid != a.grid { continue }
+            let name = field_str(r, "name")
+            if name.len() == 0 { name = field_str(r, "room_name") }
+            if name.len() > 0 && name.len() <= 64 { return name }
+        }
+    }
+    for r in known {
+        if r.id == a.id { return r.name.clone() }
+    }
+    "Room ${a.id}"
+}
+
+/// The /v1/map body from the decoded map JSON; `.None` when the grid is unusable.
+pub fn build_map(data: [u8], known: [RoomName]) -> Option<str> {
+    let .Some(source) = parse_json(data) else { return .None }
+    let width = number(source, "width") ?? 0
+    let height = number(source, "height") ?? 0
+    if width < 1 || height < 1 || width > MAX_SIDE || height > MAX_SIDE { return .None }
+    let resolution = number(source, "resolution") ?? 50
+    let origin_x = number(source, "origin_x") ?? 0
+    let origin_y = number(source, "origin_y") ?? 0
+    let size = width.to_u64() * height.to_u64()
+    let .Some(packed) = unb64(bytes_of(field_str(source, "map_data")).view_of()) else { return .None }
+    let .Some(grid) = inflate(packed.view_of(), size) else { return .None }
+    if grid.len() != size { return .None }
+
+    let areas: Vec<Area> = []
+    // Index into `areas` plus one, by grid value.
+    let slot: [u64; 64] = [0; 64]
+    for g in 3..64u64 {
+        let area = Area { grid: g.to_i64(), id: g.to_i64(), color: 0 }
+        if source.get_view("map_room_info") is .Some(list) {
+            for i in 0..std.num.min(list.len(), 256) {
+                let .Some(r) = list.at_view(i) else { continue }
+                if (field_int(r, "grid_id") ?? -1) != g.to_i64() { continue }
+                area.id = field_int(r, "room_id") ?? g.to_i64()
+                area.color = field_int(r, "color") ?? 0
+            }
+        }
+        if area.id < 1 || area.id > 253 { area.id = g.to_i64() }
+        areas.push(area)
+        slot[g] = areas.len()
+    }
+
+    let cells: Vec<u8> = Vec.with_capacity<u8>(size)
+    let w = width.to_u64()
+    for i in 0..size {
+        let v = grid[i]
+        if v == 0 {
+            cells.push(0)
+        } else if v < 3 {
+            cells.push(FLOOR)
+        } else if v < 64 {
+            let n = slot[v.to_u64()] - 1
+            areas[n].cells += 1
+            areas[n].sum_x += i % w
+            areas[n].sum_y += i / w
+            cells.push(areas[n].id.to_u8())
+        } else {
+            cells.push(WALL)
+        }
+    }
+
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    put_num(mut out, "width", width)
+    put_num(mut out, "height", height)
+    put_num(mut out, "resolution", resolution)
+    put_num(mut out, "originX", origin_x)
+    put_num(mut out, "originY", origin_y)
+    put_text(mut out, "cells", b64(std.compress.deflate.deflate_zlib(cells.view_of()).view_of()))
+    put_key(mut out, "rooms")
+    out.push_byte('[')
+    for a in areas {
+        if a.cells == 0 { continue }
+        put_sep(mut out)
+        out.push_byte('{')
+        put_num(mut out, "id", a.id)
+        put_text(mut out, "name", name_of(source, a, known))
+        put_num(mut out, "x", origin_x + (a.sum_x / a.cells).to_i64() * resolution + resolution / 2)
+        put_num(mut out, "y", origin_y + (a.sum_y / a.cells).to_i64() * resolution + resolution / 2)
+        put_num(mut out, "color", a.color)
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    if field_bool(source, "have_pile") {
+        let x = number(source, "pile_x") ?? 0
+        let y = number(source, "pile_y") ?? 0
+        put_key(mut out, "dock")
+        put(mut out, "{\"x\":$x,\"y\":$y}")
+    } else {
+        put_null(mut out, "dock")
+    }
+    if source.get_view("position") is .Some(p) {
+        put_point(mut out, "robot", p)
+    } else {
+        put_null(mut out, "robot")
+    }
+    put_paths(mut out, source)
+    out.push_byte('}')
+    .Some(finish(move out))
+}

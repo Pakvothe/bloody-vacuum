@@ -1,0 +1,289 @@
+namespace vacuum
+
+priv const SAMPLE: str = r#"{"version":7,"online":true,"stale":false,"at":1800000000,"status":4,"statusText":"status.Sweeping",
+"activity":"cleaning","battery":87,"charging":false,"area_m2":12.34,"minutes":18,"progress":40,"fault":0,
+"mode":"both","suction":2,"water":1,"times":1,"volume":50,"dnd":false,"settings":{"child_lock":false,"dry_hours":2,"x":"no"},
+"station":{"task":"drying","progress":30,"dryLeftMin":90,"clean":false,"dirty":true},
+"supplies":[{"id":"main_brush","percent":80,"hoursLeft":120}],"rooms":[{"id":3,"name":"Kitchen\t\n!"}],
+"plans":[{"id":"a1","name":"Morning","rooms":[3,4],"own":false,"steps":[{"rooms":[4,3],"mode":3,"suction":2,"water":1,"times":1,"path":2,"dust":true,"wash":false,"later":1},{"rooms":[],"mode":1,"suction":4,"water":0,"times":3,"path":1,"dust":false,"wash":false}]}],
+"schedules":[{"id":1785851231,"on":true,"days":[1,3,0],"repeat":true,"hour":9,"minute":30,"plan":"a1"}],
+"can":["pause","dock","set:volume"]}"#
+
+priv fn has(out: str, line: str) -> bool {
+    for l in out.split("\n") {
+        if l == line { return true }
+    }
+    let _ = dbg(out.clone())
+    false
+}
+
+test "a full state" {
+    let out = read_state(SAMPLE)?
+    for l in ["v\t7", "online\t1", "at\t1800000000000", "activity\tcleaning", "statusKey\tsweeping", "area\t123",
+        "fault\t", "mode\t3", "suction\t2", "station\t1\t30\t90\t0\t1", "setting\tchild_lock\t0\tb",
+        "setting\tdry_hours\t2\tn", "supply\tmain_brush\t80\t120", "room\t3\tKitchen  !", "plan\t\"a1\"\tMorning\t3,4\t0", "step\t4,3\t3\t2\t1\t1\t2\t1\t0", "step\t\t1\t4\t0\t3\t1\t0\t0",
+        "schedule\t1785851231\t1\t69\t1\t9\t30\t\"a1\"", "can\tset:volume"] {
+        assert has(out, l)
+    }
+}
+
+test "a state with nearly nothing" {
+    let out = read_state(r#"{"version":1,"activity":"dancing"}"#)?
+    assert has(out, "activity\tunknown")
+    assert has(out, "battery\t-1")
+    assert has(out, "online\t0")
+}
+
+priv fn refused(op: u32, text: str) -> bool {
+    let _ = run(op, text) catch { Error.Bad => return true }
+    false
+}
+
+test "hostile answers are refused, not trapped" {
+    for bad in ["", "[]", "{}", "null", "{\"version\":\"1\"}", "{\"version\":1", "<html>"] {
+        assert refused(1, bad)
+        assert refused(3, bad)
+        assert refused(11, bad)
+    }
+    let deep: str = ""
+    for _ in 0..3000 { deep.push("[") }
+    assert refused(1, deep)
+    let out = read_state(r#"{"version":1e999,"at":-5,"battery":1e300,"schedules":[{"id":1,"days":[99,-1,"x"],"hour":{}}],"rooms":7,"supplies":[null],"settings":[1],"station":{"progress":"a"}}"#) catch { Error.Bad => "refused" }
+    assert !out.is_empty()
+}
+
+test "random input never traps" {
+    let seed: u64 = 12345
+    let alphabet: str = "{}[]\":,0123456789.-eabcversion\\ "
+    for _ in 0..3000 {
+        let s: str = ""
+        for _ in 0..80 {
+            seed = (seed * 1103515245 + 12345) % 2147483648
+            let at: u64 = (seed / 65536) % alphabet.len()
+            s.push(alphabet[at..at + 1])
+        }
+        for op in [1u32, 3, 6, 7, 8, 9, 11, 12, 13, 2] {
+            let _ = run(op, s) catch { Error.Bad => "" }
+        }
+    }
+}
+
+test "buttons follow the state and can" {
+    let all: Vec<str> = ["start", "pause", "resume", "stop", "dock", "clean_rooms", "stop_station"]
+    assert buttons("idle", true, all, 0, 0, "") == "start,dock"
+    assert buttons("idle", true, all, 2, 0, "") == "clean_rooms,dock"
+    assert buttons("charging", true, all, 0, 0, "") == "start"
+    assert buttons("cleaning", true, all, 0, 0, "") == "pause,dock,stop"
+    assert buttons("paused", true, all, 0, 0, "") == "resume,dock,stop"
+    assert buttons("returning", true, all, 0, 0, "") == "pause,stop"
+    assert buttons("station", true, all, 0, 1, "") == "stop_station"
+    assert buttons("station", true, all, 0, 2, "") == ""
+    assert buttons("cleaning", false, all, 0, 0, "") == ""
+    let few: Vec<str> = ["locate"]
+    assert buttons("cleaning", true, few, 0, 0, "") == ""
+    assert allowed(all, "start", "") && !allowed(all, "set", "volume")
+    let named: Vec<str> = ["set:volume"]
+    assert allowed(named, "set", "volume") && !allowed(named, "set", "mode")
+}
+
+test "orders" {
+    let id: str = "0f8fad5b-d9cb-469f-a165-70867728950e"
+    assert order("start\n$id")? == "{\"id\":\"$id\",\"action\":\"start\"}"
+    assert order("clean_rooms\n$id\nrooms=[3,4]\ntimes=2")? == "{\"id\":\"$id\",\"action\":\"clean_rooms\",\"rooms\":[3,4],\"times\":2}"
+    assert order("set\n$id\nname=\"volume\"\nvalue=40")? == "{\"id\":\"$id\",\"action\":\"set\",\"name\":\"volume\",\"value\":40}"
+    assert order("schedule_on\n$id\nschedule=1785851231\non=false")? == "{\"id\":\"$id\",\"action\":\"schedule_on\",\"schedule\":1785851231,\"on\":false}"
+    for bad in ["reboot\n$id", "start\nnope", "start\n$id\nrooms=[1]", "clean_rooms\n$id", "set\n$id\nname=\"volume\"",
+        "run_plan\n$id\nplan={}", "run_plan\n$id\nplan=1\nplan=2", "run_plan\n$id\nplan=\"a\",\"action\":\"stop\""] {
+        assert refused(6, bad)
+    }
+    assert order_result(r#"{"result":"done"}"#) == "done\t"
+    assert order_result(r#"{"result":"refused","reason":"busy"}"#) == "refused\tbusy"
+    assert order_result(r#"{"result":"great"}"#) == "unsure\t"
+    assert order_result("garbage") == "unsure\t"
+}
+
+test "pairing links and typed values" {
+    let pin: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let code: str = "00112233445566778899aabbccddeeff"
+    let link: str = "bloodyvacuum://pair?host=192.168.1.20&port=8788&pin=$pin&code=$code"
+    assert pair_link(link)? == "192.168.1.20\n8788\n$pin\n$code"
+    assert pairing(" server.local ", "8788", pin.replace("ab", "AB:"), code)? == "server.local\n8788\n$pin\n$code"
+    for bad in ["http://pair?host=a", "bloodyvacuum://pair?host=a&port=1", "bloodyvacuum://pair?host=a%2Fb&port=1&pin=$pin&code=$code",
+        "bloodyvacuum://pair?host=a&port=70000&pin=$pin&code=$code", "bloodyvacuum://pair?host=a&port=1&pin=abc&code=$code",
+        "bloodyvacuum://pair?host=a&port=1&pin=$pin&code=%", "bloodyvacuum://pair?host=a&port=1&pin=$pin&code=ab%0d%0acd000000000000"] {
+        assert refused(8, bad)
+    }
+    assert pair_body("c", " Fran's \"phone\" ") == "{\"code\":\"c\",\"name\":\"Fran's \\\"phone\\\"\"}"
+    assert pair_secret(r#"{"secret":"abcdefghijklmnop+/="}"#)? == "abcdefghijklmnop+/="
+    assert refused(11, r#"{"secret":"abcdefghijklmnop\r\nX: 1"}"#)
+}
+
+test "ages" {
+    assert age(100000, 90000) == "0 0"
+    assert age(1000000, 100000) == "1 15"
+    assert age(10000000, 1) == "2 2"
+    assert age(1000000000, 1) == "3 11"
+    assert age(1, 0) == "-1 0"
+}
+
+priv fn request(w: u64, h: u64, cells: [u8]) -> Vec<u8> {
+    let b: Vec<u8> = []
+    b.push(w.to_u8())
+    b.push(0)
+    b.push(h.to_u8())
+    b.push(0)
+    for i in 0..256u64 {
+        b.push(i.to_u8())
+        b.push(0)
+        b.push(0)
+        b.push(255)
+    }
+    for i in 0..cells.len() { b.push(cells[i]) }
+    b
+}
+
+test "the picture is cropped, flipped and scaled" {
+    // Bottom row first: rooms 1 and 2 below a wall, with an empty border.
+    let cells: Vec<u8> = [0, 0, 0, 0, 0, 1, 2, 0, 0, 255, 255, 0, 0, 0, 0, 0]
+    let input = request(4, 4, cells.view_of())
+    let out: Vec<u8> = []
+    for _ in 0..2000 { out.push(0) }
+    let n = picture(input.view_of(), mut out.items.slice_mut(0, 2000))
+    assert n == 10 + 8 * 8 * 4
+    assert out[1] == 1 && out[3] == 1 && out[5] == 2 && out[7] == 2 && out[9] == 4
+    // Top left is the wall, bottom right room 2.
+    assert out[10] == 255 && out[13] == 255
+    assert out[10 + 63 * 4 + 3] == 2
+    assert picture(input.view_of(), mut out.items.slice_mut(0, 100)) == -5
+    assert picture(input.view_of()[0..1030], mut out.items.slice_mut(0, 2000)) == -1
+}
+
+test "a tap finds the room" {
+    let b: Vec<u8> = [4, 0, 2, 0, 0, 0, 0, 0, 0, 0]
+    for c in [1u8, 1, 255, 2, 0, 0, 0, 0] { b.push(c) }
+    // The room row is the lowest one: y 1 from the top.
+    b[6] = 1
+    assert room_at(b.view_of()) == 1
+    b[4] = 3
+    assert room_at(b.view_of()) == 2
+    b[6] = 0
+    assert room_at(b.view_of()) == 0
+    b[8] = 2
+    assert room_at(b.view_of()) == 2
+    assert room_at(b.view_of()[0..12]) == -1
+}
+
+test "a map" {
+    let out = read_map(r#"{"width":10,"height":8,"resolution":50,"originX":-100,"originY":0,"cells":"eJwDAAAAAAE=",
+"rooms":[{"id":3,"name":"Kitchen","x":0,"y":100,"color":1}],"dock":{"x":-100,"y":0},"robot":null,"path":[[0,50],[0,0],[50,50]]}"#)?
+    for l in ["size\t10\t8", "room\t3\t20\t60\tKitchen", "dock\t0\t80", "path\t20,70;|;30,70;", "cells\teJwDAAAAAAE="] {
+        assert has(out, l)
+    }
+    assert refused(3, r#"{"width":100000,"height":8,"resolution":50,"cells":"AA=="}"#)
+    assert refused(3, r#"{"width":8,"height":8,"resolution":0,"cells":"AA=="}"#)
+    assert refused(3, r#"{"width":8,"height":8,"resolution":50,"cells":"<script>"}"#)
+}
+
+priv fn steps_of_plan(steps: str) -> u64 {
+    let out = read_state("{\"version\":1,\"plans\":[{\"id\":5,\"name\":\"p\",\"rooms\":[],\"own\":true,\"steps\":$steps}]}") catch { Error.Bad => return 99 }
+    assert has(out, "plan\t5\tp\t\t1")
+    let n: u64 = 0
+    for l in out.split("\n") {
+        if l.starts_with("step\t") { n += 1 }
+    }
+    n
+}
+
+priv const STEP: str = r#"{"rooms":[3,4],"mode":3,"suction":3,"water":1,"times":1,"path":2,"dust":true,"wash":true}"#
+
+test "steps the app cannot show are not read at all" {
+    assert steps_of_plan("[$STEP]") == 1
+    assert steps_of_plan("[$STEP,$STEP,$STEP,$STEP,$STEP]") == 5
+    for bad in ["null", "[]", "{}", "7", "\"x\"", "[$STEP,$STEP,$STEP,$STEP,$STEP,$STEP]", "[$STEP,{}]", "[null]",
+        "[$STEP,${STEP.replace("\"mode\":3", "\"mode\":5")}]", "[${STEP.replace("\"water\":1", "\"water\":-1")}]",
+        "[${STEP.replace("\"times\":1", "\"times\":1.5")}]", "[${STEP.replace("\"path\":2", "\"path\":\"2\"")}]",
+        "[${STEP.replace("\"dust\":true", "\"dust\":1")}]", "[${STEP.replace("[3,4]", "[\"3\\n\"]")}]",
+        "[${STEP.replace("[3,4]", "[[3]]")}]", "[${STEP.replace("[3,4]", "null")}]", "[${STEP.replace(",\"wash\":true", "")}]"] {
+        assert steps_of_plan(bad) == 0
+    }
+}
+
+test "orders that save and delete" {
+    let id: str = "0f8fad5b-d9cb-469f-a165-70867728950e"
+    let head: str = "{\"id\":\"$id\",\"action\":"
+    assert order("plan_save\n$id\nplan=0\nname=\"Café \\\"1\\\"\"\nsteps=[$STEP]")? == "$head\"plan_save\",\"plan\":0,\"name\":\"Café \\\"1\\\"\",\"steps\":[$STEP]}"
+    assert order("plan_delete\n$id\nplan=1785860001")? == "$head\"plan_delete\",\"plan\":1785860001}"
+    let when: str = "schedule=0\nplan=1\ndays=[1,3]\nhour=9\nminute=30\nrepeat=true\non=true"
+    assert order("schedule_save\n$id\n$when")? == "$head\"schedule_save\",\"schedule\":0,\"plan\":1,\"days\":[1,3],\"hour\":9,\"minute\":30,\"repeat\":true,\"on\":true}"
+    assert order("schedule_delete\n$id\nschedule=12")? == "$head\"schedule_delete\",\"schedule\":12}"
+
+    let save: str = "plan_save\n$id\nplan=1\nname=\"a\"\nsteps="
+    assert !refused(6, "$save[$STEP,$STEP,$STEP,$STEP,$STEP]")
+    for steps in ["[]", "[$STEP,$STEP,$STEP,$STEP,$STEP,$STEP]", "{}", "1", "[1]", "[{}]", "[null]",
+        "[${STEP.replace("\"mode\":3", "\"mode\":0")}]", "[${STEP.replace("\"suction\":3", "\"suction\":5")}]",
+        "[${STEP.replace("\"water\":1", "\"water\":4")}]", "[${STEP.replace("\"times\":1", "\"times\":true")}]",
+        "[${STEP.replace("\"path\":2", "\"path\":2.5")}]", "[${STEP.replace("\"dust\":true", "\"dust\":\"yes\"")}]",
+        "[${STEP.replace(",\"wash\":true", "")}]", "[${STEP.replace("\"wash\":true", "\"wash\":true,\"x\":1")}]",
+        "[${STEP.replace("\"wash\":true", "\"dust\":true")}]", "[${STEP.replace("[3,4]", "[3,3]")}]",
+        "[${STEP.replace("[3,4]", "[\"3\"]")}]", "[${STEP.replace("[3,4]", "[-1]")}]", "[${STEP.replace("[3,4]", "{}")}]"] {
+        assert refused(6, "$save$steps")
+    }
+    for name in ["\"\"", "\"abcdefghijklmnopqrstuv\"", "\"ééééééééééé\"", "\"a\\nb\"", "\"a\\u0000\"", "\"a\\u0085\"", "7", "[\"a\"]"] {
+        assert refused(6, "plan_save\n$id\nplan=1\nname=$name\nsteps=[$STEP]")
+    }
+    assert !refused(6, "plan_save\n$id\nplan=1\nname=\"abcdefghijklmnopqrstu\"\nsteps=[$STEP]")
+    for change in [["days=[1,3]", "days=[]"], ["days=[1,3]", "days=[0]"], ["days=[1,3]", "days=[8]"], ["days=[1,3]", "days=[1,1]"],
+        ["days=[1,3]", "days=3"], ["hour=9", "hour=24"], ["minute=30", "minute=60"], ["repeat=true", "repeat=1"], ["on=true", "on=\"on\""],
+        ["plan=1", "plan=0"], ["plan=1", "plan=\"1\""], ["schedule=0", "schedule=-1"], ["on=true", "extra=1"], ["\non=true", ""]] {
+        assert refused(6, "schedule_save\n$id\n${when.replace(change[0], change[1])}")
+    }
+    for bad in ["plan_delete\n$id", "plan_delete\n$id\nplan=0", "plan_delete\n$id\nschedule=1", "schedule_delete\n$id\nschedule=0",
+        "schedule_delete\n$id\nschedule=[1]", "plan_save\n$id\nplan=0\nname=\"a\""] {
+        assert refused(6, bad)
+    }
+}
+
+test "one process at a time" {
+    let all: Vec<str> = ["start", "pause", "resume", "stop", "dock", "clean_rooms", "stop_station"]
+    for a in ["cleaning", "paused", "returning", "station"] {
+        assert busy(a, 0, "")
+    }
+    for a in ["idle", "charging", "error", "unknown"] {
+        assert !busy(a, 0, "") && !busy(a, -1, "") && !busy(a, 9, "charged")
+        for task in [1i64, 2, 3] {
+            assert busy(a, task, "")
+        }
+    }
+    assert busy("charging", 0, "breakcharging") && busy("station", 0, "goingtowash")
+    // Every busy state has a way out and none offers to start.
+    assert buttons("charging", true, all, 0, 1, "") == "stop_station"
+    assert buttons("idle", true, all, 2, 3, "") == "stop_station"
+    assert buttons("charging", true, all, 0, 2, "") == ""
+    assert buttons("returning", true, all, 0, 0, "") == "pause,stop"
+    assert buttons("station", true, all, 0, 0, "goingtowash") == "stop"
+    assert buttons("station", true, all, 0, 3, "washbreak") == "stop_station,stop"
+    assert buttons("station", true, all, 0, 0, "stationworking") == "stop"
+    assert buttons("station", true, all, 0, -1, "") == "stop_station"
+    assert buttons("charging", true, all, 2, 0, "breakcharging") == "stop"
+    for a in ["idle", "charging", "cleaning", "paused", "returning", "station", "error", "unknown"] {
+        for task in [-1i64, 0, 1, 2, 3, 9] {
+            if !busy(a, task, "") { continue }
+            let shown: str = buttons(a, true, all, 1, task, "")
+            assert !shown.contains("start") && !shown.contains("clean_rooms")
+            // Emptying the dust ends alone; an error keeps its own buttons.
+            assert !shown.is_empty() || task == 2
+        }
+    }
+    assert run(15, "charging\t1\t")? == "1"
+    assert run(15, "charging\t0\tcharged")? == "0"
+    assert refused(15, "charging\t1")
+}
+
+test "what happened while nobody was looking" {
+    let text = "{\"last\":9,\"busy\":true,\"news\":[{\"id\":8,\"kind\":\"finished\",\"at\":100,\"value\":42,\"minutes\":50,\"name\":\"\"},{\"id\":9,\"kind\":\"scheduled\",\"at\":101,\"value\":7,\"minutes\":0,\"name\":\"a\\tb\"},{\"id\":9,\"kind\":\"party\"}]}"
+    let out = news(text)?
+    assert out.starts_with("last\t9\nbusy\t1\nnews\t8\tfinished\t100\t42\t50\t\nnews\t9\tscheduled\t101\t7\t0\ta")
+    assert !out.contains("party") && out.split("\n")[3].split("\t").len() == 7
+    let bad = news("[]") catch { Error.Bad => "bad" }
+    assert bad == "bad"
+}

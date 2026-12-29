@@ -1,0 +1,104 @@
+/// Matrices made by qrencode from invented texts, drawn here into pictures.
+namespace vacuum
+
+priv const BYTES: str = "#######.#...#...#.####.##.####### #.....#.#.....#..#..#..#..#.....# #.###.#....#.##...##...#..#.###.# #.###.#.##........##.#.##.#.###.# #.###.#..#####..#.#..####.#.###.# #.....#.......#####..#.#..#.....# #######.#.#.#.#.#.#.#.#.#.####### ........#.#....#####..#.#........ #.##.###.#.#..#####..####.#..#.## ....##.....###..##.##..##.#..#..# #.###.##.....#....#..#####..##..# ...#.....#.....#.#..###.#..###.#. .#....#.#####.#.#..######...#..## ###..#.#.#...##..#..##.#.#....... ###.#.#.##..#....#.###...#..#.#.. .##.##..#.#.#.##.....##.##...##.# #..#..#..#.##.....#..##..####.#.# #####..#...#...##.#....########## #.#.#.#.#.##.#.##.#..#....#..#.#. ##..##..####...#.####.###.#.#..## ##..###....###..#..#..#.##.#..##. ###.##..###..####...#######...#.# ...######.###.##.####..#..#.##.## .##....##...####....#.#...#.##..# #.#.#.###..##....####.#######...# ........#...#..##.##.#..#...#.#.. #######.##.#.#..######.##.#.###.. #.....#.##.....#.##....##...##### #.###.#..#...#..####..#########.# #.###.#.####.##.##.#..##...#.#### #.###.#.#..##.###...##.####..#... #.....#..#.###...##.#.#.###.....# #######.#..#.....###.#....#####.."
+priv const DIGITS: str = "#######...##..####### #.....#.#...#.#.....# #.###.#.#..#..#.###.# #.###.#.#...#.#.###.# #.###.#.##..#.#.###.# #.....#.#..##.#.....# #######.#.#.#.####### ..........#.......... ..#..####.####.#####. ..####..#.###....#... ####..#....#.#.##.#.. ###....#..##...#.#... ###.#.#..##.###.##.## ........#.##....##... #######.##..#..#.#.## #.....#.#.#.##..#.#.. #.###.#...#####..#..# #.###.#.....#.#..#... #.###.#.##.#.#..##.## #.....#...#...##.###. #######...##..####.##"
+priv const LETTERS: str = "#######.##....####### #.....#.#..#..#.....# #.###.#.#..##.#.###.# #.###.#.#.....#.###.# #.###.#.#.#...#.###.# #.....#...#...#.....# #######.#.#.#.####### ........#............ .##.#.##....#.#.##### .#......####....#...# ..##.###.##...#.##... .##.##.#..##.#.#.###. #...#.#.#.###.###.#.# ........##.#..#...#.# #######.#.#....#.##.. #.....#..#.##.##.#... #.###.#.#.#...####### #.###.#..#.#.#.#...#. #.###.#.#..#.###.#..# #.....#.#.####...#.## #######....#.###....#"
+
+/// The matrix with `s` pixels per module and a margin, `turns` quarter turns, `ink` on `paper`.
+priv fn picture_of(matrix: str, s: u64, turns: u64, ink: u8, paper: u8) -> Vec<u8> {
+    let rows: Vec<str> = matrix.split(" ")
+    let n: u64 = rows.len()
+    let side: u64 = (n + 8) * s
+    let out: Vec<u8> = []
+    for y in 0..side {
+        for x in 0..side {
+            let col: u64 = x / s
+            let row: u64 = y / s
+            let dark: bool = false
+            if col >= 4 && row >= 4 && col < n + 4 && row < n + 4 {
+                let c: u64 = col - 4
+                let r: u64 = row - 4
+                for _ in 0..turns {
+                    let held: u64 = c
+                    c = r
+                    r = n - 1 - held
+                }
+                dark = rows[r].byte(c) == '#'
+            }
+            out.push(if dark { ink } else { paper })
+        }
+    }
+    out
+}
+
+priv fn side_of(matrix: str, s: u64) -> u64 {
+    (matrix.split(" ").len() + 8) * s
+}
+
+priv fn reads(matrix: str, s: u64, turns: u64, ink: u8, paper: u8, want: str) -> bool {
+    let p = picture_of(matrix, s, turns, ink, paper)
+    let side: u64 = side_of(matrix, s)
+    let .Some(got) = qr_text(p.view_of(), side, side) else { return false }
+    let text = std.bytes.Bytes.new()
+    for i in 0..got.len() { text.push_byte(got[i]) }
+    let out: str = text.to_str() catch { _ => return false }
+    out == want
+}
+
+test "codes are read in the three modes, turned and inverted" {
+    for turns in 0..4u64 {
+        assert reads(BYTES, 4, turns, 0, 255, "bloodyvacuum://pair?host=pc.local&port=8788")
+        assert reads(BYTES, 3, turns, 230, 20, "bloodyvacuum://pair?host=pc.local&port=8788")
+    }
+    assert reads(DIGITS, 5, 0, 40, 200, "0123456789012345")
+    assert reads(LETTERS, 6, 1, 0, 255, "HELLO WORLD")
+}
+
+test "wrong codewords are corrected up to the limit of the block" {
+    let field = field_tables()
+    // A block of zeros is a code word: errors on top of it must go back to zero.
+    let block: Vec<u8> = []
+    for _ in 0..44u64 { block.push(0) }
+    for i in 0..9u64 { block[i * 4] = (i + 1).to_u8() }
+    assert correct(field, mut block, 18, 9)
+    assert all_zero(block)
+    for i in 0..10u64 { block[i * 3] = 77 }
+    assert !correct(field, mut block, 18, 9)
+}
+
+test "a picture with no code gives nothing, and bad requests are refused" {
+    let seed: u64 = 7
+    for n in 0..20u64 {
+        let w: u64 = 21 + n * 7
+        let h: u64 = 21 + n * 3
+        let p: Vec<u8> = []
+        for i in 0..w * h {
+            seed = (seed * 1103515245 + 12345) % 2147483648
+            p.push(if n % 2 == 0 { (seed / 65536 % 256).to_u8() } else if (i / w + i % w) % (n + 1) == 0 { 0 } else { 255 })
+        }
+        assert qr_text(p.view_of(), w, h).is_none()
+        assert qr_text(p.view_of(), w + 1, h).is_none()
+    }
+    let out: Vec<u8> = []
+    for _ in 0..100u64 { out.push(0) }
+    for bad in [[0u8, 0, 0, 0], [21, 0, 21, 0], [255, 255, 255, 255], [1, 0, 1, 0]] {
+        let input: Vec<u8> = []
+        for i in 0..4u64 { input.push(bad[i]) }
+        assert qr_request(input.view_of(), mut out.items.slice_mut(0, 100)) == -1
+    }
+    let short: Vec<u8> = [21, 0]
+    assert qr_request(short.view_of(), mut out.items.slice_mut(0, 100)) == -1
+}
+
+test "a small answer buffer is said, not overrun" {
+    let p = picture_of(LETTERS, 4, 0, 0, 255)
+    let side: u64 = side_of(LETTERS, 4)
+    let input: Vec<u8> = [side.to_u8(), 0, side.to_u8(), 0]
+    for i in 0..p.len() { input.push(p[i]) }
+    let out: Vec<u8> = []
+    for _ in 0..20u64 { out.push(0) }
+    assert qr_request(input.view_of(), mut out.items.slice_mut(0, 4)) == -5
+    assert qr_request(input.view_of(), mut out.items.slice_mut(0, 20)) == 11
+    assert out[0] == 'H' && out[10] == 'D'
+}

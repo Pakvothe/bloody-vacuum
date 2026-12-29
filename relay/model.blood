@@ -1,0 +1,469 @@
+/// The robot's properties and what /v1/state says about them.
+namespace relay
+
+pub enum Val {
+    Int { v: i64 },
+    Flag { v: bool },
+    Text { v: str },
+}
+
+pub struct Props {
+    m: Map<u64, Val> = Map.new<u64, Val>()
+}
+
+pub fn Props.put(mut p: Props, siid: u64, piid: u64, move v: Val) { p.m.insert(siid * 1000 + piid, move v) }
+
+pub fn Props.int(p: Props, siid: u64, piid: u64) -> Option<i64> {
+    let .Some(v) = p.m.get_view(siid * 1000 + piid) else { return .None }
+    match v {
+        .Int { v } => .Some(v),
+        .Flag { v } => .Some(if v { 1i64 } else { 0i64 }),
+        .Text { .. } => .None,
+    }
+}
+
+pub fn Props.flag(p: Props, siid: u64, piid: u64) -> bool { (p.int(siid, piid) ?? 0) != 0 }
+
+pub fn Props.text(p: Props, siid: u64, piid: u64) -> str {
+    let .Some(v) = p.m.get_view(siid * 1000 + piid) else { return "" }
+    match v {
+        .Text { v } => v.clone(),
+        .Int { .. } => "",
+        .Flag { .. } => "",
+    }
+}
+
+pub fn val_of(v: std.json.Value) -> Option<Val> {
+    if v.as_bool() is .Some(b) { return .Some(Val.Flag { v: b }) }
+    if v.as_str() is .Some(s) { return .Some(Val.Text { v: s }) }
+    if as_int(v) is .Some(n) { return .Some(Val.Int { v: n }) }
+    .None
+}
+
+pub fn put_val(mut out: std.bytes.Bytes, v: Val) {
+    match v {
+        .Int { v } => out.push_i64(v),
+        .Flag { v } => out.push_str(if v { "true" } else { "false" }),
+        .Text { v } => put_str(mut out, v),
+    }
+}
+
+pub struct Setting {
+    name: str
+    siid: u64
+    piid: u64
+    min: i64
+    max: i64
+    flag: bool = false
+}
+
+pub fn settings_table() -> Vec<Setting> {
+    [
+        Setting { name: "mode", siid: 2, piid: 4, min: 1, max: 4 },
+        Setting { name: "suction", siid: 2, piid: 9, min: 1, max: 4 },
+        Setting { name: "water", siid: 2, piid: 10, min: 0, max: 3 },
+        Setting { name: "times", siid: 2, piid: 8, min: 1, max: 3 },
+        Setting { name: "volume", siid: 4, piid: 2, min: 0, max: 100 },
+        Setting { name: "dnd", siid: 11, piid: 1, min: 0, max: 1, flag: true },
+        Setting { name: "path", siid: 2, piid: 74, min: 1, max: 3 },
+        Setting { name: "child_lock", siid: 5, piid: 1, min: 0, max: 1, flag: true },
+        Setting { name: "carpet_boost", siid: 2, piid: 20, min: 0, max: 1, flag: true },
+        Setting { name: "resume_after_charge", siid: 2, piid: 23, min: 0, max: 1, flag: true },
+        Setting { name: "auto_dust", siid: 2, piid: 32, min: 0, max: 1, flag: true },
+        Setting { name: "auto_dry", siid: 2, piid: 34, min: 0, max: 1, flag: true },
+        Setting { name: "mop_wash", siid: 2, piid: 28, min: 0, max: 1, flag: true },
+    ]
+}
+
+/// Settings from `path` on go inside `settings{}` of the state.
+priv const EXTRA_FROM: u64 = 6
+
+pub fn status_key(status: i64) -> str {
+    match status {
+        1 => "idle", 2 => "charging", 3 => "break_charging", 4 => "sweeping", 5 => "paused",
+        6 => "going_to_charge", 7 => "going_to_wash", 8 => "remote", 9 => "charged", 10 => "mapping",
+        11 => "updating", 12 => "station_multitask", 13 => "multitask_recharge", 14 => "station_working",
+        15 => "error", 16 => "sweeping_and_mopping", 17 => "mopping", 18 => "mapping_paused",
+        19 => "going_to_charge_break", 20 => "wash_break", 21 => "going_to_charge_mapping",
+        22 => "station_assisting", 23 => "station_assisted", 24 => "going_to_charge_assisting",
+        _ => "unknown",
+    }
+}
+
+pub fn activity(p: Props) -> str {
+    match p.int(2, 2) ?? 0 {
+        1 => "idle",
+        2 | 3 | 9 => "charging",
+        4 | 8 | 10 | 16 | 17 => "cleaning",
+        5 | 18 => "paused",
+        6 | 13 | 19 | 21 | 24 => "returning",
+        7 | 12 | 14 | 20 | 22 | 23 => "station",
+        15 => "error",
+        _ => "unknown",
+    }
+}
+
+/// Charging with a cleaning half done, which goes on by itself.
+pub fn mid_charge(p: Props) -> bool {
+    p.int(2, 2) == .Some(3)
+}
+
+/// drying, emptying, washing or none.
+pub fn station_task(p: Props) -> str {
+    let .Some(v) = parse_json(bytes_of(p.text(2, 18)).view_of()) else { return "none" }
+    match field_int(v, "mode") ?? 0 {
+        1 => "drying",
+        2 => "emptying",
+        3 => "washing",
+        _ => "none",
+    }
+}
+
+priv fn station_progress(p: Props) -> i64 {
+    let .Some(v) = parse_json(bytes_of(p.text(2, 18)).view_of()) else { return 0 }
+    field_int(v, "progress") ?? 0
+}
+
+pub fn rooms_of(p: Props) -> Vec<RoomName> {
+    let out: Vec<RoomName> = []
+    let .Some(v) = parse_json(bytes_of(p.text(2, 16)).view_of()) else { return out }
+    let .Some(list) = v.get_view("rooms") else { return out }
+    for i in 0..std.num.min(list.len(), 64u64) {
+        let .Some(r) = list.at_view(i) else { continue }
+        let .Some(id) = field_int(r, "id") else { continue }
+        if id < 0 || id > 100000 { continue }
+        out.push(RoomName { id: id, name: field_str(r, "name") })
+    }
+    out
+}
+
+pub struct Schedule {
+    id: i64
+    on: bool
+    week: i64
+    time: i64
+    /// The saved plan it runs.
+    plan: Option<i64> = .None
+}
+
+priv fn int_at(v: std.json.Value, key: str, i: u64) -> i64 {
+    let .Some(list) = v.get_view(key) else { return 0 }
+    let .Some(x) = list.at_view(i) else { return 0 }
+    as_int(x) ?? 0
+}
+
+priv fn plan_at(v: std.json.Value, i: u64) -> Option<i64> {
+    let .Some(list) = v.get_view("clean_conf") else { return .None }
+    let .Some(conf) = list.at_view(i) else { return .None }
+    let .Some(id) = field_int(conf, "cid") else { return .None }
+    if id > 0 { .Some(id) } else { .None }
+}
+
+/// The plans saved in the robot, from 2.42.
+pub fn robot_plans(p: Props) -> Vec<Plan> {
+    let out: Vec<Plan> = []
+    let .Some(v) = parse_json(bytes_of(p.text(2, 42)).view_of()) else { return out }
+    let .Some(list) = v.get_view("user_labels") else { return out }
+    for i in 0..std.num.min(list.len(), 32u64) {
+        let .Some(x) = list.at_view(i) else { continue }
+        let id = field_int(x, "id") ?? 0
+        if id <= 0 || id > 9000000000000000 { continue }
+        let rooms: Vec<i64> = []
+        if x.get_view("room_ids") is .Some(ids) {
+            for r in 0..std.num.min(ids.len(), 32u64) {
+                let .Some(y) = ids.at_view(r) else { continue }
+                if as_int(y) is .Some(n) { rooms.push(n) }
+            }
+        }
+        out.push(Plan { id: id, name: field_str(x, "name"), rooms: rooms })
+    }
+    out
+}
+
+pub fn schedules_of(p: Props) -> Vec<Schedule> {
+    let out: Vec<Schedule> = []
+    let .Some(v) = parse_json(bytes_of(p.text(2, 19)).view_of()) else { return out }
+    let .Some(ids) = v.get_view("id") else { return out }
+    for i in 0..std.num.min(ids.len(), 64u64) {
+        out.push(Schedule { id: int_at(v, "id", i), on: int_at(v, "on", i) != 0, week: int_at(v, "week", i), time: int_at(v, "time", i), plan: plan_at(v, i) })
+    }
+    out
+}
+
+/// The text of 2.19 with one schedule switched, keeping every other field.
+pub fn schedule_toggled(p: Props, id: i64, on: bool) -> Option<str> {
+    let .Some(v) = parse_json(bytes_of(p.text(2, 19)).view_of()) else { return .None }
+    let list = schedules_of(p)
+    let .Some(ids) = v.get_view("id") else { return .None }
+    if ids.len() != list.len() || (list.filter { s => s.id == id }).len() != 1 { return .None }
+    let .Some(fields) = members(v) else { return .None }
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    for f in fields {
+        put_key(mut out, f.0)
+        if f.0 == "on" {
+            out.push_byte('[')
+            for s in list {
+                put_sep(mut out)
+                out.push_str(if (if s.id == id { on } else { s.on }) { "1" } else { "0" })
+            }
+            out.push_byte(']')
+        } else {
+            out.push_str(f.1.encode())
+        }
+    }
+    out.push_byte('}')
+    .Some(finish(move out))
+}
+
+priv fn members(v: std.json.Value) -> Option<Vec<(str, std.json.Value)>> {
+    if v is .Object { keys, values } {
+        let out: Vec<(str, std.json.Value)> = []
+        for i in 0..keys.len() { out.push((keys[i].clone(), values[i].clone())) }
+        return .Some(out)
+    }
+    .None
+}
+
+pub struct Plan {
+    id: i64
+    name: str
+    rooms: Vec<i64>
+    times: Option<i64> = .None
+    suction: Option<i64> = .None
+    water: Option<i64> = .None
+    mode: Option<i64> = .None
+    /// From the relay's plans.json, not from the robot.
+    own: bool = false
+    steps: Option<Vec<PlanStep>> = .None
+}
+
+/// One cleaning of a plan. No rooms is the whole home.
+pub struct PlanStep {
+    rooms: Vec<i64> = []
+    mode: i64 = 1
+    suction: i64 = 2
+    water: i64 = 2
+    times: i64 = 1
+    path: i64 = 2
+    dust: bool = false
+    wash: bool = false
+}
+
+/// The text of get-user-define: a row of names, then one row for each step. `.None` when a step has something the app
+/// does not show (drawn zones, choices made by the robot): saving it back would lose it.
+pub fn plan_steps_of(text: str) -> Option<Vec<PlanStep>> {
+    let .Some(v) = parse_json(bytes_of(text).view_of()) else { return .None }
+    if v.len() < 2 || v.len() > 6 { return .None }
+    let .Some(names) = v.at_view(0) else { return .None }
+    let out: Vec<PlanStep> = []
+    for i in 1..v.len() {
+        let .Some(row) = v.at_view(i) else { return .None }
+        let s = PlanStep {}
+        let kind: i64 = 0
+        for k in 0..names.len() {
+            let .Some(name_value) = names.at_view(k) else { return .None }
+            let .Some(name) = name_value.as_str() else { return .None }
+            let .Some(x) = row.at_view(k) else { return .None }
+            let n = as_int(x) ?? -1
+            if name == "mode" { kind = n }
+            else if name == "mop" { s.mode = n }
+            else if name == "fan" { s.suction = n }
+            else if name == "water" { s.water = n }
+            else if name == "clean_count" { s.times = n }
+            else if name == "clean_path" { s.path = n }
+            else if name == "more" {
+                if n < 0 || n > 3 { return .None }
+                s.dust = (n & 1) != 0
+                s.wash = (n & 2) != 0
+            }
+            else if name == "ai" { if n != 0 { return .None } }
+            else if name == "mode_data" {
+                for r in 0..std.num.min(x.len(), 32u64) {
+                    let .Some(y) = x.at_view(r) else { return .None }
+                    let .Some(id) = as_int(y) else { return .None }
+                    s.rooms.push(id)
+                }
+            }
+        }
+        if !(kind == 1 && s.rooms.len() == 0 || kind == 3 && s.rooms.len() > 0) { return .None }
+        if s.mode < 1 || s.mode > 4 || s.suction < 1 || s.suction > 4 || s.water < 0 || s.water > 3 { return .None }
+        if s.times < 1 || s.times > 3 || s.path < 1 || s.path > 3 { return .None }
+        out.push(move s)
+    }
+    .Some(out)
+}
+
+pub fn week_of(days: [i64], repeat: bool) -> i64 {
+    let bits: [i64; 7] = [32, 16, 8, 4, 2, 1, 64]
+    let week: i64 = if repeat { 128 } else { 0 }
+    for d in days {
+        if d >= 1 && d <= 7 { week = week | bits[(d - 1).to_u64()] }
+    }
+    week
+}
+
+/// What the relay knows besides the properties.
+pub struct Context {
+    online: bool
+    stale: bool
+    plans: Vec<Plan>
+    can: Vec<str>
+}
+
+priv fn put_int_opt(mut out: std.bytes.Bytes, key: str, v: Option<i64>) {
+    if v is .Some(n) { put_num(mut out, key, n) } else { put_null(mut out, key) }
+}
+
+priv fn put_int_list(mut out: std.bytes.Bytes, key: str, list: [i64]) {
+    put_key(mut out, key)
+    out.push_byte('[')
+    for n in list {
+        put_sep(mut out)
+        out.push_i64(n)
+    }
+    out.push_byte(']')
+}
+
+priv fn put_setting(mut out: std.bytes.Bytes, p: Props, s: Setting) {
+    if s.flag { put_flag(mut out, s.name, p.flag(s.siid, s.piid)) } else { put_num(mut out, s.name, p.int(s.siid, s.piid) ?? 0) }
+}
+
+priv fn put_tank(mut out: std.bytes.Bytes, key: str, v: Option<i64>, full: str) {
+    if v is .Some(n) { put_text(mut out, key, if n == 0 { "ok" } else { full }) } else { put_null(mut out, key) }
+}
+
+pub fn fault_of(p: Props) -> i64 {
+    if parse_json(bytes_of(p.text(2, 66)).view_of()) is .Some(v) {
+        if v.get_view("fault") is .Some(list) {
+            if list.at_view(0) is .Some(x) { return as_int(x) ?? 0 }
+        }
+    }
+    p.int(2, 3) ?? 0
+}
+
+/// The members of /v1/state without `version` and `at`, as `...}`.
+pub fn state_tail(p: Props, ctx: Context) -> str {
+    let out = std.bytes.Bytes.new()
+    let status = p.int(2, 2) ?? 0
+    put_flag(mut out, "online", ctx.online)
+    put_flag(mut out, "stale", ctx.stale)
+    put_num(mut out, "status", status)
+    put_text(mut out, "statusText", status_key(status))
+    put_text(mut out, "activity", activity(p))
+    put_num(mut out, "battery", p.int(3, 1) ?? 0)
+    put_flag(mut out, "charging", (p.int(3, 2) ?? 0) == 1)
+    // Hundredths of a square metre, checked against this robot's own history.
+    let area = p.int(2, 6) ?? 0
+    put_num(mut out, "area_m2", if area < 0 || area > 1000000000 { 0 } else { (area + 50) / 100 })
+    put_num(mut out, "minutes", (p.int(2, 7) ?? 0) / 60)
+    put_num(mut out, "progress", p.int(2, 89) ?? 0)
+    put_num(mut out, "fault", fault_of(p))
+    let table = settings_table()
+    for i in 0..EXTRA_FROM { put_setting(mut out, p, table[i]) }
+    put_key(mut out, "settings")
+    out.push_byte('{')
+    for i in EXTRA_FROM..table.len() {
+        if p.int(table[i].siid, table[i].piid).is_some() { put_setting(mut out, p, table[i]) }
+    }
+    out.push_byte('}')
+    put_key(mut out, "station")
+    out.push_byte('{')
+    put_text(mut out, "task", station_task(p))
+    put_num(mut out, "progress", station_progress(p))
+    put_num(mut out, "dryLeftMin", p.int(2, 90) ?? 0)
+    put_tank(mut out, "clean", p.int(2, 98), "empty")
+    put_tank(mut out, "dirty", p.int(2, 97), "full")
+    out.push_byte('}')
+
+    put_key(mut out, "supplies")
+    out.push_byte('[')
+    let supplies: [(str, u64, u64); 6] = [("main_brush", 12, 2), ("side_brush", 13, 2), ("filter", 14, 2), ("mop", 9, 2), ("detergent", 18, 4), ("dust_bag", 19, 2)]
+    for i in 0..6u64 {
+        let (name, siid, hours) = supplies[i]
+        let .Some(percent) = p.int(siid, 1) else { continue }
+        put_sep(mut out)
+        out.push_byte('{')
+        put_text(mut out, "id", name)
+        put_num(mut out, "percent", percent)
+        put_int_opt(mut out, "hoursLeft", p.int(siid, hours))
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+
+    put_key(mut out, "rooms")
+    out.push_byte('[')
+    for r in rooms_of(p) {
+        put_sep(mut out)
+        out.push_byte('{')
+        put_num(mut out, "id", r.id)
+        put_text(mut out, "name", r.name)
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+
+    put_key(mut out, "plans")
+    out.push_byte('[')
+    for plan in ctx.plans {
+        put_sep(mut out)
+        out.push_byte('{')
+        put_num(mut out, "id", plan.id)
+        put_text(mut out, "name", plan.name)
+        put_int_list(mut out, "rooms", plan.rooms.view_of())
+        put_flag(mut out, "own", plan.own)
+        if plan.steps is .Some(steps) {
+            put_key(mut out, "steps")
+            out.push_byte('[')
+            for s in steps {
+                put_sep(mut out)
+                out.push_byte('{')
+                put_int_list(mut out, "rooms", s.rooms.view_of())
+                put_num(mut out, "mode", s.mode)
+                put_num(mut out, "suction", s.suction)
+                put_num(mut out, "water", s.water)
+                put_num(mut out, "times", s.times)
+                put_num(mut out, "path", s.path)
+                put_flag(mut out, "dust", s.dust)
+                put_flag(mut out, "wash", s.wash)
+                out.push_byte('}')
+            }
+            out.push_byte(']')
+        } else {
+            put_null(mut out, "steps")
+        }
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+
+    put_key(mut out, "schedules")
+    out.push_byte('[')
+    for s in schedules_of(p) {
+        put_sep(mut out)
+        out.push_byte('{')
+        put_num(mut out, "id", s.id)
+        put_flag(mut out, "on", s.on)
+        // 1 is Monday, 7 Sunday.
+        let days: Vec<i64> = []
+        let bits: [i64; 7] = [32, 16, 8, 4, 2, 1, 64]
+        for d in 0..7u64 {
+            if (s.week & bits[d]) != 0 { days.push(d.to_i64() + 1) }
+        }
+        put_int_list(mut out, "days", days.view_of())
+        put_flag(mut out, "repeat", (s.week & 128) != 0)
+        put_num(mut out, "hour", (s.time >> 8) & 255)
+        put_num(mut out, "minute", s.time & 255)
+        put_int_opt(mut out, "plan", s.plan)
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+
+    put_key(mut out, "can")
+    out.push_byte('[')
+    for name in ctx.can {
+        put_sep(mut out)
+        put_str(mut out, name)
+    }
+    out.push_byte(']')
+    out.push_byte('}')
+    finish(move out)
+}
